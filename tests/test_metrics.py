@@ -101,6 +101,8 @@ class JsonFailureTests(unittest.TestCase):
         self.assertEqual(rates["judge_0"]["fail_rate"], 0.5)
         self.assertEqual(rates["judge_0"]["n_partial"], 0)
         self.assertEqual(rates["judge_0"]["n_length_truncated"], 0)
+        self.assertEqual(rates["judge_0"]["n_missing_provider"], 2)
+        self.assertEqual(rates["judge_0"]["providers"], {})
 
     def test_empty_response_is_not_a_judge_failure(self) -> None:
         rates = json_failure_rates(
@@ -131,6 +133,45 @@ class JsonFailureTests(unittest.TestCase):
         self.assertEqual(rates["judge_0"]["n_failed"], 0)
         self.assertEqual(rates["judge_0"]["n_empty_response"], 1)
         self.assertEqual(rates["judge_0"]["fail_rate"], 0.0)
+
+    def test_counts_providers_per_judge(self) -> None:
+        rates = json_failure_rates(
+            [
+                {
+                    "judge_outputs": [
+                        {
+                            "judge_id": "judge_0",
+                            "model": "a",
+                            "provider": "z-ai",
+                            "error": None,
+                            "verdict": {"results": [{"criterion_id": 0}]},
+                        },
+                        {
+                            "judge_id": "judge_1",
+                            "model": "b",
+                            "provider": None,
+                            "error": None,
+                            "verdict": {"results": [{"criterion_id": 0}]},
+                        },
+                    ]
+                },
+                {
+                    "judge_outputs": [
+                        {
+                            "judge_id": "judge_0",
+                            "model": "a",
+                            "provider": "z-ai",
+                            "error": None,
+                            "verdict": {"results": [{"criterion_id": 0}]},
+                        },
+                    ]
+                },
+            ]
+        )
+        self.assertEqual(rates["judge_0"]["providers"], {"z-ai": 2})
+        self.assertEqual(rates["judge_0"]["n_missing_provider"], 0)
+        self.assertEqual(rates["judge_1"]["providers"], {})
+        self.assertEqual(rates["judge_1"]["n_missing_provider"], 1)
 
 
 class SampleByCategoryTests(unittest.TestCase):

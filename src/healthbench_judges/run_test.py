@@ -43,6 +43,8 @@ def summarize_run(example: HealthBenchExample, result: dict[str, Any]) -> dict[s
             {
                 "judge_id": output.judge_id,
                 "model": output.model,
+                "provider": output.provider,
+                "cost": output.cost,
                 "error": output.error,
                 "breakdown": breakdown_as_dict(breakdown),
                 "verdict": output.verdict.model_dump(),
@@ -90,7 +92,7 @@ async def run_test_examples(
 
         print(f"  response: {_preview(summary['response'])}")
         for judge in summary["judges"]:
-            print(f"  {judge['judge_id']} ({judge['model']})")
+            print(f"  {judge['judge_id']} ({judge['model']}) provider={judge.get('provider')} cost={judge.get('cost')}")
             if judge["error"]:
                 print(f"    ERROR {judge['error']}")
                 continue

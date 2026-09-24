@@ -71,9 +71,10 @@ class MetadataTests(unittest.TestCase):
         raw = SimpleNamespace(
             response_metadata={"finish_reason": "length", "provider": "z-ai"}
         )
-        finish, provider = extract_call_metadata({"raw": raw})
+        finish, provider, cost = extract_call_metadata({"raw": raw})
         self.assertEqual(finish, "length")
         self.assertEqual(provider, "z-ai")
+        self.assertIsNone(cost)
 
     def test_ignores_literal_openrouter_model_provider(self) -> None:
         raw = SimpleNamespace(
@@ -82,7 +83,7 @@ class MetadataTests(unittest.TestCase):
                 "model_provider": "openrouter",
             }
         )
-        finish, provider = extract_call_metadata(raw)
+        finish, provider, _cost = extract_call_metadata(raw)
         self.assertEqual(finish, "stop")
         self.assertIsNone(provider)
 
@@ -91,7 +92,7 @@ class MetadataTests(unittest.TestCase):
             response_metadata={"model_provider": "openrouter"},
             generation_info={"finish_reason": "length", "provider": "Google"},
         )
-        finish, provider = extract_call_metadata(raw)
+        finish, provider, _cost = extract_call_metadata(raw)
         self.assertEqual(finish, "length")
         self.assertEqual(provider, "Google")
 
@@ -103,7 +104,19 @@ class MetadataTests(unittest.TestCase):
             provider_preferences("z-ai/glm-5.3-flash", settings),  # type: ignore[arg-type]
             {"order": ["z-ai"], "allow_fallbacks": False},
         )
-        self.assertIsNone(provider_preferences("other/model", settings))  # type: ignore[arg-type]
+        self.assertEqual(
+            provider_preferences("other/model", settings),  # type: ignore[arg-type]
+            None,
+        )
+
+    def test_reads_cost(self) -> None:
+        raw = SimpleNamespace(
+            response_metadata={"finish_reason": "stop", "provider": "z-ai", "cost": 0.012}
+        )
+        finish, provider, cost = extract_call_metadata(raw)
+        self.assertEqual(finish, "stop")
+        self.assertEqual(provider, "z-ai")
+        self.assertEqual(cost, 0.012)
 
 
 class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
@@ -151,10 +164,12 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         incomplete = JudgeCallResult(
             verdict=JudgeVerdict(results=[_result(0, True)]),
             finish_reason="stop",
+            provider="z-ai",
         )
         complete = JudgeCallResult(
             verdict=JudgeVerdict(results=[_result(0, True), _result(1, False)]),
             finish_reason="stop",
+            provider="z-ai",
         )
         node = make_judge_node(0, "z-ai/glm-5.3-flash")
         with (
@@ -228,8 +243,14 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
                 "healthbench_judges.graph.nodes.ainvoke_judge_verdict",
                 new=AsyncMock(
                     side_effect=[
-                        JudgeCallResult(verdict=JudgeVerdict(results=[_result(0, True)])),
-                        JudgeCallResult(verdict=JudgeVerdict(results=[_result(0, False)])),
+                        JudgeCallResult(
+                            verdict=JudgeVerdict(results=[_result(0, True)]),
+                            provider="z-ai",
+                        ),
+                        JudgeCallResult(
+                            verdict=JudgeVerdict(results=[_result(0, False)]),
+                            provider="z-ai",
+                        ),
                     ]
                 ),
             ),
@@ -295,6 +316,41 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output["error"], "empty_response")
         self.assertEqual(output["verdict"]["results"], [])
 
+    async def test_retries_when_provider_missing_then_succeeds(self) -> None:
+        settings = SimpleNamespace(judge_max_attempts=3)
+        node = make_judge_node(0, "z-ai/glm-5.3-flash")
+        missing = JudgeCallResult(
+            verdict=JudgeVerdict(results=[_result(0, True)]),
+            finish_reason="stop",
+            provider=None,
+        )
+        ok = JudgeCallResult(
+            verdict=JudgeVerdict(results=[_result(0, True)]),
+            finish_reason="stop",
+            provider="z-ai",
+            cost=0.01,
+        )
+        with (
+            patch("healthbench_judges.graph.nodes.get_settings", return_value=settings),
+            patch(
+                "healthbench_judges.graph.nodes.ainvoke_judge_verdict",
+                new=AsyncMock(side_effect=[missing, ok]),
+            ),
+            patch("healthbench_judges.graph.nodes.asyncio.sleep", new=AsyncMock()),
+        ):
+            result = await node(
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "rubrics": [{"criterion": "a", "points": 1.0}],
+                    "response": "ok",
+                }
+            )
+        output = result["judge_outputs"][0]
+        self.assertEqual(output["attempts"], 2)
+        self.assertEqual(output["provider"], "z-ai")
+        self.assertEqual(output["cost"], 0.01)
+        self.assertIsNone(output["error"])
+
 
 def _judge_settings() -> SimpleNamespace:
     return SimpleNamespace(
@@ -341,6 +397,38 @@ class AinvokeJudgeVerdictTests(unittest.IsolatedAsyncioTestCase):
                     settings=_judge_settings(),  # type: ignore[arg-type]
                 )
         self.assertEqual(str(ctx.exception), "network down")
+
+    async def test_missing_provider_raises_after_all_methods(self) -> None:
+        verdict = JudgeVerdict(results=[_result(0, True)])
+        structured = MagicMock()
+        structured.ainvoke = AsyncMock(
+            return_value={
+                "parsed": verdict,
+                "raw": SimpleNamespace(
+                    content="",
+                    response_metadata={"finish_reason": "stop"},
+                ),
+            }
+        )
+        chat = MagicMock()
+        chat.with_structured_output.return_value = structured
+        chat.ainvoke = AsyncMock(
+            return_value=SimpleNamespace(
+                content=(
+                    '{"results":[{"criterion_id":0,"explanation":"ok",'
+                    '"criteria_met":true}]}'
+                ),
+                response_metadata={"finish_reason": "stop"},
+            )
+        )
+        with patch("healthbench_judges.llm.ChatOpenRouter", return_value=chat):
+            with self.assertRaises(RuntimeError) as ctx:
+                await ainvoke_judge_verdict(
+                    "z-ai/glm-5.3-flash",
+                    [("human", "hi")],
+                    settings=_judge_settings(),  # type: ignore[arg-type]
+                )
+        self.assertIn("upstream provider", str(ctx.exception))
 
 
 if __name__ == "__main__":

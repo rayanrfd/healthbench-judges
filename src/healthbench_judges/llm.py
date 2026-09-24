@@ -15,6 +15,10 @@ class JudgeCallResult:
     verdict: JudgeVerdict | None
     finish_reason: str | None = None
     provider: str | None = None
+    cost: float | None = None
+
+
+MISSING_PROVIDER_ERROR = "OpenRouter did not return an upstream provider"
 
 
 def provider_preferences(
@@ -92,11 +96,21 @@ def _upstream_provider(value: object) -> str | None:
     return text
 
 
-def extract_call_metadata(payload: object) -> tuple[str | None, str | None]:
+def _as_cost(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_call_metadata(payload: object) -> tuple[str | None, str | None, float | None]:
     # ChatOpenRouter (langchain_openrouter 0.2.x) writes:
     # - response_metadata["provider"] from the OpenRouter API top-level `provider`
     #   (the upstream vendor, e.g. "z-ai")
     # - response_metadata["model_provider"] = "openrouter" (LangChain routing id)
+    # - response_metadata["cost"] from usage.cost when present
     # - generation_info["finish_reason"] / ["provider"] (non-stream + stream)
     # LangChain then merges generation_info into response_metadata.
     raw: object = payload
@@ -115,6 +129,7 @@ def extract_call_metadata(payload: object) -> tuple[str | None, str | None]:
 
     finish: str | None = None
     provider: str | None = None
+    cost: float | None = None
     for meta in buckets:
         if finish is None:
             value = meta.get("finish_reason") or meta.get("native_finish_reason")
@@ -126,7 +141,9 @@ def extract_call_metadata(payload: object) -> tuple[str | None, str | None]:
             # TODO: only keep this if ChatOpenRouter ever stores the upstream
             # vendor here; today it is the literal "openrouter".
             provider = _upstream_provider(meta.get("model_provider"))
-    return finish, provider
+        if cost is None:
+            cost = _as_cost(meta.get("cost"))
+    return finish, provider, cost
 
 
 def verdict_from_payload(payload: object) -> JudgeVerdict | None:
@@ -174,6 +191,17 @@ async def ainvoke_judge_verdict(
     last_error: Exception | None = None
     finish_reason: str | None = None
     provider: str | None = None
+    cost: float | None = None
+
+    def _accept(verdict: JudgeVerdict | None) -> JudgeCallResult | None:
+        if verdict is None or not provider:
+            return None
+        return JudgeCallResult(
+            verdict=verdict,
+            finish_reason=finish_reason,
+            provider=provider,
+            cost=cost,
+        )
 
     for method in STRUCTURED_OUTPUT_METHODS:
         try:
@@ -183,14 +211,12 @@ async def ainvoke_judge_verdict(
                 include_raw=True,
             )
             payload = await structured.ainvoke(messages)
-            finish_reason, provider = extract_call_metadata(payload)
-            verdict = verdict_from_payload(payload)
-            if verdict is not None:
-                return JudgeCallResult(
-                    verdict=verdict,
-                    finish_reason=finish_reason,
-                    provider=provider,
-                )
+            finish_reason, provider, cost = extract_call_metadata(payload)
+            accepted = _accept(verdict_from_payload(payload))
+            if accepted is not None:
+                return accepted
+            if provider is None:
+                last_error = RuntimeError(f"{model_name}: {MISSING_PROVIDER_ERROR}")
         except Exception as exc:
             last_error = exc
 
@@ -202,13 +228,19 @@ async def ainvoke_judge_verdict(
         raw_message = None
 
     if raw_message is not None:
-        finish_reason, provider = extract_call_metadata(raw_message)
-        verdict = verdict_from_text(message_text(raw_message.content))
-        return JudgeCallResult(
-            verdict=verdict,
-            finish_reason=finish_reason,
-            provider=provider,
-        )
+        finish_reason, provider, cost = extract_call_metadata(raw_message)
+        accepted = _accept(verdict_from_text(message_text(raw_message.content)))
+        if accepted is not None:
+            return accepted
+        if provider is None:
+            last_error = RuntimeError(f"{model_name}: {MISSING_PROVIDER_ERROR}")
+        else:
+            return JudgeCallResult(
+                verdict=None,
+                finish_reason=finish_reason,
+                provider=provider,
+                cost=cost,
+            )
 
     if raw_error is not None:
         raise raw_error
@@ -218,4 +250,5 @@ async def ainvoke_judge_verdict(
         verdict=None,
         finish_reason=finish_reason,
         provider=provider,
+        cost=cost,
     )

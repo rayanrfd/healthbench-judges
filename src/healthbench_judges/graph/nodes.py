@@ -112,6 +112,8 @@ async def _judge_with_retries(
                     f"{model_name} returned no parseable judge JSON "
                     f"(finish_reason={call.finish_reason})"
                 )
+            elif not call.provider:
+                last_error = f"{model_name} returned no upstream provider"
             elif not verdict.results:
                 last_error = f"{model_name} returned empty judge JSON"
             elif n_criteria == 1:
@@ -128,6 +130,7 @@ async def _judge_with_retries(
                         attempts=attempt,
                         finish_reason=call.finish_reason,
                         provider=call.provider,
+                        cost=call.cost,
                         missing_ids=[],
                         duplicate_ids=[],
                         out_of_range_ids=(
@@ -147,6 +150,7 @@ async def _judge_with_retries(
                     attempts=attempt,
                     finish_reason=call.finish_reason,
                     provider=call.provider,
+                    cost=call.cost,
                     missing_ids=missing,
                     duplicate_ids=duplicates,
                     out_of_range_ids=out_of_range,
@@ -226,10 +230,15 @@ async def _judge_per_criterion(
     finish_reason: str | None = None
     provider: str | None = None
     attempts = 1
+    cost_sum = 0.0
+    n_costs = 0
     for index, output in scored:
         attempts = max(attempts, output.attempts)
         finish_reason = output.finish_reason
         provider = output.provider
+        if output.cost is not None:
+            cost_sum += output.cost
+            n_costs += 1
         duplicate_ids.extend(output.duplicate_ids)
         out_of_range_ids.extend(output.out_of_range_ids)
         if output.error or not output.verdict.results:
@@ -239,6 +248,7 @@ async def _judge_per_criterion(
         item = output.verdict.results[0].model_copy(update={"criterion_id": index})
         assembled.append(item)
 
+    total_cost = cost_sum if n_costs else None
     missing_ids = sorted(set(missing_ids))
     if not assembled:
         return JudgeOutput(
@@ -249,6 +259,7 @@ async def _judge_per_criterion(
             attempts=attempts,
             finish_reason=finish_reason,
             provider=provider,
+            cost=total_cost,
             missing_ids=missing_ids,
         )
     return JudgeOutput(
@@ -259,6 +270,7 @@ async def _judge_per_criterion(
         attempts=attempts,
         finish_reason=finish_reason,
         provider=provider,
+        cost=total_cost,
         missing_ids=missing_ids,
         duplicate_ids=sorted(set(duplicate_ids)),
         out_of_range_ids=sorted(set(out_of_range_ids)),

@@ -38,6 +38,7 @@ class JudgeOutput(BaseModel):
     attempts: int = 1
     finish_reason: str | None = None
     provider: str | None = None
+    cost: float | None = None
     missing_ids: list[int] = Field(default_factory=list)
     duplicate_ids: list[int] = Field(default_factory=list)
     out_of_range_ids: list[int] = Field(default_factory=list)

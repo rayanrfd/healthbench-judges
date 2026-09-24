@@ -5,7 +5,7 @@ from typing import Literal
 
 from dotenv import find_dotenv, load_dotenv
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +21,38 @@ def load_env() -> bool:
 
 
 load_env()
+
+
+def pinned_judge_providers(
+    judge_models: tuple[str, ...],
+    judge_providers: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Exige exactement un slug OpenRouter par juge. Pas de fallback silencieux."""
+    cleaned: dict[str, list[str]] = dict(judge_providers)
+    missing: list[str] = []
+    invalid: list[str] = []
+    for model in judge_models:
+        names = cleaned.get(model) or []
+        slugs = [str(name).strip() for name in names if str(name).strip()]
+        if not slugs:
+            missing.append(model)
+        elif len(slugs) != 1:
+            invalid.append(model)
+        else:
+            cleaned[model] = slugs
+    if missing or invalid:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"sans provider : {', '.join(missing)}")
+        if invalid:
+            parts.append(
+                f"doivent avoir exactement un slug : {', '.join(invalid)}"
+            )
+        raise ValueError(
+            "JUDGE_PROVIDERS : chaque juge doit avoir exactement un provider "
+            "epingle (pas de fallback). " + " ; ".join(parts)
+        )
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -85,6 +117,15 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @model_validator(mode="after")
+    def require_one_provider_per_judge(self) -> "Settings":
+        object.__setattr__(
+            self,
+            "judge_providers",
+            pinned_judge_providers(self.judge_models, self.judge_providers),
+        )
+        return self
 
 
 @lru_cache

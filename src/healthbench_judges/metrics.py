@@ -72,6 +72,8 @@ def json_failure_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "n_partial": 0,
             "n_length_truncated": 0,
             "n_empty_response": 0,
+            "n_missing_provider": 0,
+            "providers": {},
         }
     )
     for row in rows:
@@ -90,6 +92,12 @@ def json_failure_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 bucket["n_partial"] += 1
             if output.get("finish_reason") == "length":
                 bucket["n_length_truncated"] += 1
+            provider = output.get("provider")
+            if provider:
+                counts = bucket["providers"]
+                counts[str(provider)] = counts.get(str(provider), 0) + 1
+            else:
+                bucket["n_missing_provider"] += 1
 
     report: dict[str, dict[str, Any]] = {}
     for judge_id, bucket in sorted(by_judge.items()):
@@ -101,6 +109,8 @@ def json_failure_rates(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "n_partial": bucket["n_partial"],
             "n_length_truncated": bucket["n_length_truncated"],
             "n_empty_response": bucket["n_empty_response"],
+            "n_missing_provider": bucket["n_missing_provider"],
+            "providers": dict(bucket["providers"]),
             "fail_rate": None if n_calls == 0 else bucket["n_failed"] / n_calls,
         }
     return report
