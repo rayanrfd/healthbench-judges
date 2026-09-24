@@ -430,6 +430,36 @@ class AinvokeJudgeVerdictTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertIn("upstream provider", str(ctx.exception))
 
+    async def test_falls_back_to_pinned_slug_when_metadata_omits_provider(self) -> None:
+        verdict = JudgeVerdict(results=[_result(0, True)])
+        structured = MagicMock()
+        structured.ainvoke = AsyncMock(
+            return_value={
+                "parsed": verdict,
+                "raw": SimpleNamespace(
+                    content="",
+                    response_metadata={"finish_reason": "stop", "cost": 0.002},
+                ),
+            }
+        )
+        chat = MagicMock()
+        chat.with_structured_output.return_value = structured
+        settings = SimpleNamespace(
+            openrouter_api_key="test-key",
+            judge_temperature=0.0,
+            judge_max_tokens=16000,
+            judge_providers={"z-ai/glm-5.3-flash": ["z-ai/fp8"]},
+        )
+        with patch("healthbench_judges.llm.ChatOpenRouter", return_value=chat):
+            result = await ainvoke_judge_verdict(
+                "z-ai/glm-5.3-flash",
+                [("human", "hi")],
+                settings=settings,  # type: ignore[arg-type]
+            )
+        self.assertIsNotNone(result.verdict)
+        self.assertEqual(result.provider, "z-ai/fp8")
+        self.assertEqual(result.cost, 0.002)
+
 
 if __name__ == "__main__":
     unittest.main()

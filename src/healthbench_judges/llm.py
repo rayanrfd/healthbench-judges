@@ -31,6 +31,16 @@ def provider_preferences(
     return {"order": list(order), "allow_fallbacks": False}
 
 
+def pinned_slug(model: str, settings: Settings) -> str | None:
+    prefs = provider_preferences(model, settings)
+    if not prefs:
+        return None
+    order = prefs.get("order") or []
+    if not order:
+        return None
+    return str(order[0])
+
+
 def build_chat_model(
     model: str,
     *,
@@ -212,6 +222,8 @@ async def ainvoke_judge_verdict(
             )
             payload = await structured.ainvoke(messages)
             finish_reason, provider, cost = extract_call_metadata(payload)
+            if provider is None:
+                provider = pinned_slug(model_name, settings)
             accepted = _accept(verdict_from_payload(payload))
             if accepted is not None:
                 return accepted
@@ -229,6 +241,8 @@ async def ainvoke_judge_verdict(
 
     if raw_message is not None:
         finish_reason, provider, cost = extract_call_metadata(raw_message)
+        if provider is None:
+            provider = pinned_slug(model_name, settings)
         accepted = _accept(verdict_from_text(message_text(raw_message.content)))
         if accepted is not None:
             return accepted
