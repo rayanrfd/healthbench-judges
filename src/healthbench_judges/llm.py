@@ -5,7 +5,7 @@ from langchain_openrouter import ChatOpenRouter
 
 from healthbench_judges.config import Settings, get_settings
 from healthbench_judges.json_parse import parse_json_object
-from healthbench_judges.schemas import JudgeVerdict
+from healthbench_judges.schemas import JudgeVerdict, ProviderSource
 
 STRUCTURED_OUTPUT_METHODS = ("function_calling", "json_schema")
 
@@ -15,6 +15,7 @@ class JudgeCallResult:
     verdict: JudgeVerdict | None
     finish_reason: str | None = None
     provider: str | None = None
+    provider_source: ProviderSource | None = None
     cost: float | None = None
 
 
@@ -201,17 +202,42 @@ async def ainvoke_judge_verdict(
     last_error: Exception | None = None
     finish_reason: str | None = None
     provider: str | None = None
+    provider_source: ProviderSource | None = None
     cost: float | None = None
 
-    def _accept(verdict: JudgeVerdict | None) -> JudgeCallResult | None:
-        if verdict is None or not provider:
-            return None
+    def _record_metadata(
+        extracted_finish: str | None,
+        extracted_provider: str | None,
+        extracted_cost: float | None,
+    ) -> None:
+        nonlocal finish_reason, provider, provider_source, cost
+        finish_reason = extracted_finish
+        cost = extracted_cost
+        if extracted_provider:
+            provider = extracted_provider
+            provider_source = "observed"
+            return
+        fallback = pinned_slug(model_name, settings)
+        if fallback:
+            provider = fallback
+            provider_source = "pinned_fallback"
+        else:
+            provider = None
+            provider_source = None
+
+    def _result(verdict: JudgeVerdict | None) -> JudgeCallResult:
         return JudgeCallResult(
             verdict=verdict,
             finish_reason=finish_reason,
             provider=provider,
+            provider_source=provider_source,
             cost=cost,
         )
+
+    def _accept(verdict: JudgeVerdict | None) -> JudgeCallResult | None:
+        if verdict is None or not provider:
+            return None
+        return _result(verdict)
 
     for method in STRUCTURED_OUTPUT_METHODS:
         try:
@@ -221,9 +247,7 @@ async def ainvoke_judge_verdict(
                 include_raw=True,
             )
             payload = await structured.ainvoke(messages)
-            finish_reason, provider, cost = extract_call_metadata(payload)
-            if provider is None:
-                provider = pinned_slug(model_name, settings)
+            _record_metadata(*extract_call_metadata(payload))
             accepted = _accept(verdict_from_payload(payload))
             if accepted is not None:
                 return accepted
@@ -240,29 +264,17 @@ async def ainvoke_judge_verdict(
         raw_message = None
 
     if raw_message is not None:
-        finish_reason, provider, cost = extract_call_metadata(raw_message)
-        if provider is None:
-            provider = pinned_slug(model_name, settings)
+        _record_metadata(*extract_call_metadata(raw_message))
         accepted = _accept(verdict_from_text(message_text(raw_message.content)))
         if accepted is not None:
             return accepted
         if provider is None:
             last_error = RuntimeError(f"{model_name}: {MISSING_PROVIDER_ERROR}")
         else:
-            return JudgeCallResult(
-                verdict=None,
-                finish_reason=finish_reason,
-                provider=provider,
-                cost=cost,
-            )
+            return _result(None)
 
     if raw_error is not None:
         raise raw_error
     if last_error is not None:
         raise last_error
-    return JudgeCallResult(
-        verdict=None,
-        finish_reason=finish_reason,
-        provider=provider,
-        cost=cost,
-    )
+    return _result(None)

@@ -11,7 +11,12 @@ from healthbench_judges.config import get_settings, load_env
 from healthbench_judges.dataset import index_healthbench_by_prompt_id
 from healthbench_judges.exam import load_meta_by_id, lookup_exam_item
 from healthbench_judges.graph import build_graph, make_graph_input
-from healthbench_judges.judge_modes import compare_judge_outputs, summarize_mode_comparisons
+from healthbench_judges.judge_modes import (
+    compare_judge_outputs,
+    empty_inter_judge,
+    inter_judge_stats,
+    summarize_mode_comparisons,
+)
 from healthbench_judges.jsonl_io import append_jsonl, read_jsonl
 from healthbench_judges.scoring import fused_as_dict, fuse_judge_votes
 
@@ -33,6 +38,37 @@ def _result_payload(result: dict[str, Any], rubrics: list[dict]) -> dict[str, An
         "fused": fused_as_dict(fused),
         "scores": result.get("scores") or {},
         "judge_outputs": result.get("judge_outputs") or [],
+    }
+
+
+def total_judge_cost(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    cost = 0.0
+    n_priced = 0
+    n_outputs = 0
+    sources = {"observed": 0, "pinned_fallback": 0, "missing": 0}
+    providers: dict[str, dict[str, int]] = {}
+    for row in rows:
+        for mode in ("grid", "per_criterion"):
+            for output in (row.get(mode) or {}).get("judge_outputs") or []:
+                n_outputs += 1
+                if output.get("cost") is not None:
+                    cost += float(output["cost"])
+                    n_priced += 1
+                source = output.get("provider_source")
+                if source in ("observed", "pinned_fallback"):
+                    sources[source] += 1
+                else:
+                    sources["missing"] += 1
+                judge_id = str(output.get("judge_id"))
+                provider = str(output.get("provider") or "missing")
+                by_judge = providers.setdefault(judge_id, {})
+                by_judge[provider] = by_judge.get(provider, 0) + 1
+    return {
+        "n_judge_outputs": n_outputs,
+        "n_priced": n_priced,
+        "cost_usd": cost if n_priced else None,
+        "provider_source": sources,
+        "providers": providers,
     }
 
 
@@ -103,6 +139,10 @@ async def compare_judge_modes(
                             "disagreements": [],
                             "by_judge": {},
                         },
+                        "inter_judge": {
+                            "grid": empty_inter_judge(),
+                            "per_criterion": empty_inter_judge(),
+                        },
                     }
                 else:
                     graph_input = make_graph_input(
@@ -116,6 +156,7 @@ async def compare_judge_modes(
                         grid_payload["judge_outputs"],
                         per_payload["judge_outputs"],
                         item_id=item_id,
+                        rubrics=graph_input["rubrics"],
                     )
                     out_row = {
                         "id": item_id,
@@ -125,6 +166,16 @@ async def compare_judge_modes(
                         "grid": grid_payload,
                         "per_criterion": per_payload,
                         "comparison": comparison,
+                        "inter_judge": {
+                            "grid": inter_judge_stats(
+                                grid_payload["judge_outputs"],
+                                graph_input["rubrics"],
+                            ),
+                            "per_criterion": inter_judge_stats(
+                                per_payload["judge_outputs"],
+                                graph_input["rubrics"],
+                            ),
+                        },
                     }
                 async with lock:
                     append_jsonl(output, out_row)
@@ -143,16 +194,21 @@ async def compare_judge_modes(
     report["seed"] = seed
     report["requested_n"] = n
     report["responses"] = str(responses_path)
+    report["cost"] = total_judge_cost(rows)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    cost = report["cost"].get("cost_usd")
+    cost_txt = "n/a" if cost is None else f"${cost:.6f}"
     print(
         f"criterion_agreement={report['criterion_agreement']} "
+        f"spearman_fused={report.get('spearman_fused')} "
         f"mean_abs_fused_diff={report['mean_abs_fused_diff']} "
         f"n_disagreements={report['n_disagreements']} "
         f"n_missing_grid={report.get('n_missing_grid', 0)} "
-        f"n_missing_per_criterion={report.get('n_missing_per_criterion', 0)}"
+        f"n_missing_per_criterion={report.get('n_missing_per_criterion', 0)} "
+        f"cost_usd={cost_txt}"
     )
     print(f"wrote {output}")
     print(f"wrote {report_path}")

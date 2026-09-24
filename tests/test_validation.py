@@ -61,6 +61,7 @@ class JudgeOutputCompatTests(unittest.TestCase):
         self.assertEqual(output.attempts, 1)
         self.assertIsNone(output.finish_reason)
         self.assertIsNone(output.provider)
+        self.assertIsNone(output.provider_source)
         self.assertEqual(output.missing_ids, [])
         self.assertEqual(output.duplicate_ids, [])
         self.assertEqual(output.out_of_range_ids, [])
@@ -246,10 +247,12 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
                         JudgeCallResult(
                             verdict=JudgeVerdict(results=[_result(0, True)]),
                             provider="z-ai",
+                            provider_source="observed",
                         ),
                         JudgeCallResult(
                             verdict=JudgeVerdict(results=[_result(0, False)]),
                             provider="z-ai",
+                            provider_source="pinned_fallback",
                         ),
                     ]
                 ),
@@ -271,6 +274,7 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ids, [0, 1])
         self.assertTrue(output["verdict"]["results"][0]["criteria_met"])
         self.assertFalse(output["verdict"]["results"][1]["criteria_met"])
+        self.assertEqual(output["provider_source"], "pinned_fallback")
 
     async def test_records_error_when_every_attempt_is_empty(self) -> None:
         settings = SimpleNamespace(judge_max_attempts=2)
@@ -328,6 +332,7 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
             verdict=JudgeVerdict(results=[_result(0, True)]),
             finish_reason="stop",
             provider="z-ai",
+            provider_source="observed",
             cost=0.01,
         )
         with (
@@ -348,6 +353,7 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         output = result["judge_outputs"][0]
         self.assertEqual(output["attempts"], 2)
         self.assertEqual(output["provider"], "z-ai")
+        self.assertEqual(output["provider_source"], "observed")
         self.assertEqual(output["cost"], 0.01)
         self.assertIsNone(output["error"])
 
@@ -382,6 +388,7 @@ class AinvokeJudgeVerdictTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.verdict)
         self.assertEqual(result.finish_reason, "length")
         self.assertEqual(result.provider, "z-ai")
+        self.assertEqual(result.provider_source, "observed")
 
     async def test_raw_call_exception_propagates(self) -> None:
         structured = MagicMock()
@@ -458,6 +465,7 @@ class AinvokeJudgeVerdictTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNotNone(result.verdict)
         self.assertEqual(result.provider, "z-ai/fp8")
+        self.assertEqual(result.provider_source, "pinned_fallback")
         self.assertEqual(result.cost, 0.002)
 
 

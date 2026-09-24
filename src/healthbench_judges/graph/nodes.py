@@ -12,7 +12,13 @@ from healthbench_judges.llm import (
     message_text,
 )
 from healthbench_judges.prompts import build_judge_messages
-from healthbench_judges.schemas import CriterionResult, JudgeOutput, JudgeVerdict, RubricItem
+from healthbench_judges.schemas import (
+    CriterionResult,
+    JudgeOutput,
+    JudgeVerdict,
+    ProviderSource,
+    RubricItem,
+)
 from healthbench_judges.scoring import calculate_score, fuse_judge_votes, fused_as_dict
 from healthbench_judges.validation import validate_coverage
 
@@ -69,6 +75,15 @@ def _resolve_judge_mode(state: GraphState, settings: Settings) -> str:
     return mode if mode in {"grid", "per_criterion"} else "grid"
 
 
+def _combine_provider_sources(sources: list[ProviderSource | None]) -> ProviderSource | None:
+    cleaned = [source for source in sources if source]
+    if "pinned_fallback" in cleaned:
+        return "pinned_fallback"
+    if "observed" in cleaned:
+        return "observed"
+    return None
+
+
 def _as_single_result(verdict: JudgeVerdict) -> CriterionResult | None:
     if not verdict.results:
         return None
@@ -92,6 +107,7 @@ async def _judge_with_retries(
     last_error: str | None = None
     finish_reason: str | None = None
     provider: str | None = None
+    provider_source: ProviderSource | None = None
     best: JudgeOutput | None = None
     attempts_made = 0
 
@@ -106,6 +122,7 @@ async def _judge_with_retries(
             )
             finish_reason = call.finish_reason
             provider = call.provider
+            provider_source = call.provider_source
             verdict = call.verdict
             if verdict is None:
                 last_error = (
@@ -130,6 +147,7 @@ async def _judge_with_retries(
                         attempts=attempt,
                         finish_reason=call.finish_reason,
                         provider=call.provider,
+                        provider_source=call.provider_source,
                         cost=call.cost,
                         missing_ids=[],
                         duplicate_ids=[],
@@ -150,6 +168,7 @@ async def _judge_with_retries(
                     attempts=attempt,
                     finish_reason=call.finish_reason,
                     provider=call.provider,
+                    provider_source=call.provider_source,
                     cost=call.cost,
                     missing_ids=missing,
                     duplicate_ids=duplicates,
@@ -165,6 +184,7 @@ async def _judge_with_retries(
             if call is not None:
                 finish_reason = call.finish_reason
                 provider = call.provider
+                provider_source = call.provider_source
 
         if attempt < max_attempts:
             await asyncio.sleep(_backoff_seconds(attempt))
@@ -179,6 +199,7 @@ async def _judge_with_retries(
         attempts=attempts_made,
         finish_reason=finish_reason,
         provider=provider,
+        provider_source=provider_source,
     )
 
 
@@ -229,6 +250,7 @@ async def _judge_per_criterion(
     last_error: str | None = None
     finish_reason: str | None = None
     provider: str | None = None
+    provider_sources: list[ProviderSource | None] = []
     attempts = 1
     cost_sum = 0.0
     n_costs = 0
@@ -236,6 +258,7 @@ async def _judge_per_criterion(
         attempts = max(attempts, output.attempts)
         finish_reason = output.finish_reason
         provider = output.provider
+        provider_sources.append(output.provider_source)
         if output.cost is not None:
             cost_sum += output.cost
             n_costs += 1
@@ -249,6 +272,7 @@ async def _judge_per_criterion(
         assembled.append(item)
 
     total_cost = cost_sum if n_costs else None
+    provider_source = _combine_provider_sources(provider_sources)
     missing_ids = sorted(set(missing_ids))
     if not assembled:
         return JudgeOutput(
@@ -259,6 +283,7 @@ async def _judge_per_criterion(
             attempts=attempts,
             finish_reason=finish_reason,
             provider=provider,
+            provider_source=provider_source,
             cost=total_cost,
             missing_ids=missing_ids,
         )
@@ -270,6 +295,7 @@ async def _judge_per_criterion(
         attempts=attempts,
         finish_reason=finish_reason,
         provider=provider,
+        provider_source=provider_source,
         cost=total_cost,
         missing_ids=missing_ids,
         duplicate_ids=sorted(set(duplicate_ids)),

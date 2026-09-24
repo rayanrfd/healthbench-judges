@@ -10,6 +10,41 @@ def mean(values: list[float]) -> float | None:
     return sum(values) / len(values)
 
 
+def _average_ranks(values: list[float]) -> list[float]:
+    n = len(values)
+    order = sorted(range(n), key=lambda index: values[index])
+    ranks = [0.0] * n
+    index = 0
+    while index < n:
+        end = index
+        while end + 1 < n and values[order[end + 1]] == values[order[index]]:
+            end += 1
+        average = (index + end) / 2.0 + 1.0
+        for position in range(index, end + 1):
+            ranks[order[position]] = average
+        index = end + 1
+    return ranks
+
+
+def pearson_r(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    numerator = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    dx = sum((x - mean_x) ** 2 for x in xs)
+    dy = sum((y - mean_y) ** 2 for y in ys)
+    if dx == 0 or dy == 0:
+        return None
+    return numerator / (dx * dy) ** 0.5
+
+
+def spearman_rho(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    return pearson_r(_average_ranks(xs), _average_ranks(ys))
+
+
 def abs_error(soft_met: float | None, physician_rate: float | None) -> float | None:
     if soft_met is None or physician_rate is None:
         return None

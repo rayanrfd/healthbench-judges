@@ -15,6 +15,7 @@ from healthbench_judges.metrics import (
     f1_macro,
     json_failure_rates,
     pairwise_physician_agreement,
+    spearman_rho,
 )
 from healthbench_judges.run_meta_eval import _is_done
 from healthbench_judges.schemas import ChatTurn, MetaEvalExample
@@ -30,6 +31,16 @@ class AbsErrorTests(unittest.TestCase):
 
     def test_identical_is_zero(self) -> None:
         self.assertEqual(abs_error(0.0, 0.0), 0.0)
+
+
+class SpearmanTests(unittest.TestCase):
+    def test_perfect_and_reversed(self) -> None:
+        self.assertEqual(spearman_rho([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]), 1.0)
+        self.assertEqual(spearman_rho([1.0, 2.0, 3.0], [30.0, 20.0, 10.0]), -1.0)
+
+    def test_too_short_or_constant_is_undefined(self) -> None:
+        self.assertIsNone(spearman_rho([1.0], [2.0]))
+        self.assertIsNone(spearman_rho([1.0, 1.0], [2.0, 3.0]))
 
 
 class PhysicianPairTests(unittest.TestCase):
