@@ -1,0 +1,221 @@
+from dataclasses import dataclass
+from typing import Any
+
+from langchain_openrouter import ChatOpenRouter
+
+from healthbench_judges.config import Settings, get_settings
+from healthbench_judges.json_parse import parse_json_object
+from healthbench_judges.schemas import JudgeVerdict
+
+STRUCTURED_OUTPUT_METHODS = ("function_calling", "json_schema")
+
+
+@dataclass(frozen=True)
+class JudgeCallResult:
+    verdict: JudgeVerdict | None
+    finish_reason: str | None = None
+    provider: str | None = None
+
+
+def provider_preferences(
+    model: str,
+    settings: Settings,
+) -> dict[str, Any] | None:
+    order = settings.judge_providers.get(model) or []
+    if not order:
+        return None
+    return {"order": list(order), "allow_fallbacks": False}
+
+
+def build_chat_model(
+    model: str,
+    *,
+    temperature: float,
+    max_tokens: int,
+    settings: Settings | None = None,
+    openrouter_provider: dict[str, Any] | None = None,
+) -> ChatOpenRouter:
+    settings = settings or get_settings()
+    if not settings.openrouter_api_key:
+        raise ValueError(
+            "OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key."
+        )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "api_key": settings.openrouter_api_key,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "max_retries": 2,
+        "app_title": "healthbench-judges",
+    }
+    if openrouter_provider:
+        kwargs["openrouter_provider"] = openrouter_provider
+    return ChatOpenRouter(**kwargs)
+
+
+def build_generator_model(settings: Settings | None = None) -> ChatOpenRouter:
+    settings = settings or get_settings()
+    return build_chat_model(
+        settings.generator_model,
+        temperature=settings.generator_temperature,
+        max_tokens=settings.max_tokens,
+        settings=settings,
+    )
+
+
+def message_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif hasattr(block, "text"):
+                parts.append(str(block.text))
+        return "".join(parts)
+    return str(content)
+
+
+def _as_meta_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _upstream_provider(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "openrouter":
+        return None
+    return text
+
+
+def extract_call_metadata(payload: object) -> tuple[str | None, str | None]:
+    # ChatOpenRouter (langchain_openrouter 0.2.x) writes:
+    # - response_metadata["provider"] from the OpenRouter API top-level `provider`
+    #   (the upstream vendor, e.g. "z-ai")
+    # - response_metadata["model_provider"] = "openrouter" (LangChain routing id)
+    # - generation_info["finish_reason"] / ["provider"] (non-stream + stream)
+    # LangChain then merges generation_info into response_metadata.
+    raw: object = payload
+    if isinstance(payload, dict):
+        raw = payload.get("raw", payload)
+    elif hasattr(payload, "raw"):
+        raw = getattr(payload, "raw")
+
+    buckets: list[dict[str, Any]] = []
+    buckets.append(_as_meta_dict(getattr(raw, "response_metadata", None)))
+    buckets.append(_as_meta_dict(getattr(raw, "generation_info", None)))
+    if isinstance(raw, dict):
+        buckets.append(_as_meta_dict(raw.get("response_metadata")))
+        buckets.append(_as_meta_dict(raw.get("generation_info")))
+        buckets.append(raw)
+
+    finish: str | None = None
+    provider: str | None = None
+    for meta in buckets:
+        if finish is None:
+            value = meta.get("finish_reason") or meta.get("native_finish_reason")
+            if value is not None:
+                finish = str(value)
+        if provider is None:
+            provider = _upstream_provider(meta.get("provider"))
+        if provider is None:
+            # TODO: only keep this if ChatOpenRouter ever stores the upstream
+            # vendor here; today it is the literal "openrouter".
+            provider = _upstream_provider(meta.get("model_provider"))
+    return finish, provider
+
+
+def verdict_from_payload(payload: object) -> JudgeVerdict | None:
+    if isinstance(payload, JudgeVerdict):
+        return payload
+    if isinstance(payload, dict):
+        parsed = payload.get("parsed")
+        if isinstance(parsed, JudgeVerdict):
+            return parsed
+        if parsed is not None:
+            try:
+                return JudgeVerdict.model_validate(parsed)
+            except Exception:
+                pass
+        raw = payload.get("raw")
+        text = message_text(getattr(raw, "content", "") if raw is not None else "")
+        return verdict_from_text(text)
+    return None
+
+
+def verdict_from_text(text: str) -> JudgeVerdict | None:
+    data = parse_json_object(text)
+    if data is None:
+        return None
+    try:
+        return JudgeVerdict.model_validate(data)
+    except Exception:
+        return None
+
+
+async def ainvoke_judge_verdict(
+    model_name: str,
+    messages: list[tuple[str, str]],
+    *,
+    settings: Settings | None = None,
+) -> JudgeCallResult:
+    settings = settings or get_settings()
+    chat_model = build_chat_model(
+        model_name,
+        temperature=settings.judge_temperature,
+        max_tokens=settings.judge_max_tokens,
+        settings=settings,
+        openrouter_provider=provider_preferences(model_name, settings),
+    )
+    last_error: Exception | None = None
+    finish_reason: str | None = None
+    provider: str | None = None
+
+    for method in STRUCTURED_OUTPUT_METHODS:
+        try:
+            structured = chat_model.with_structured_output(
+                JudgeVerdict,
+                method=method,
+                include_raw=True,
+            )
+            payload = await structured.ainvoke(messages)
+            finish_reason, provider = extract_call_metadata(payload)
+            verdict = verdict_from_payload(payload)
+            if verdict is not None:
+                return JudgeCallResult(
+                    verdict=verdict,
+                    finish_reason=finish_reason,
+                    provider=provider,
+                )
+        except Exception as exc:
+            last_error = exc
+
+    raw_error: Exception | None = None
+    try:
+        raw_message = await chat_model.ainvoke(messages)
+    except Exception as exc:
+        raw_error = exc
+        raw_message = None
+
+    if raw_message is not None:
+        finish_reason, provider = extract_call_metadata(raw_message)
+        verdict = verdict_from_text(message_text(raw_message.content))
+        return JudgeCallResult(
+            verdict=verdict,
+            finish_reason=finish_reason,
+            provider=provider,
+        )
+
+    if raw_error is not None:
+        raise raw_error
+    if last_error is not None:
+        raise last_error
+    return JudgeCallResult(
+        verdict=None,
+        finish_reason=finish_reason,
+        provider=provider,
+    )

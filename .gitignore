@@ -1,0 +1,28 @@
+# Secrets
+.env
+
+# Environnements
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# macOS
+.DS_Store
+
+# Sorties locales et jeux de données (pas le code)
+data/
+*.jsonl
+
+# Archive et poids de modeles, s'ils apparaissent
+archive/
+*.bin
+*.safetensors
+*.ckpt

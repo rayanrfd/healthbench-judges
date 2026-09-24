@@ -1,0 +1,27 @@
+[project]
+name = "healthbench-judges"
+version = "0.1.0"
+description = "LangGraph HealthBench judges over OpenRouter"
+readme = "README.md"
+authors = [
+    { name = "rayanrfd", email = "dakhiarayan@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "datasets>=5.0.1",
+    "huggingface-hub>=1.32.0",
+    "langchain>=1.0,<2.0",
+    "langchain-core>=1.0,<2.0",
+    "langchain-openrouter>=0.2.9",
+    "langgraph>=1.0,<2.0",
+    "pydantic>=2",
+    "pydantic-settings>=2.15.0",
+    "python-dotenv>=1.2.3",
+]
+
+[project.scripts]
+healthbench-judges = "healthbench_judges:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
