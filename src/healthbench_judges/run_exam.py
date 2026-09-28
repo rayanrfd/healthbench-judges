@@ -1,8 +1,41 @@
+"""Note des réponses existantes avec le jury de 3 juges (grilles des médecins).
+
+Garanties pour le test de Richter (même instrument des deux côtés) :
+
+- **Empreinte du jury** : chaque ligne porte `jury_fingerprint` (voir
+  `instrument.py`). Une reprise refuse de continuer dans un fichier noté avec
+  une autre empreinte.
+- **Jury complet** : une réponse n'est notée que si les 3 juges ont rendu un
+  verdict complet (aucune erreur, aucun critère manquant, provider présent).
+  Sinon la ligne est `incomplete_jury`, sans score, et sera retentée.
+- **Configs entrelacées** : pour chaque id, les configs sont notées ensemble,
+  dans un ordre tiré au hasard (graine fixe). Une dérive du provider dans le
+  temps touche alors les deux côtés de la même façon. Chaque ligne est
+  horodatée (`scored_at`).
+- **Pauses** : après plusieurs jurys incomplets d'affilée, toute la campagne
+  se met en pause puis reprend. Après la dernière pause, elle s'arrête proprement
+  (code 3) ; relancer la même commande reprend là où elle s'est arrêtée.
+- **Taux d'échec** : si un juge reste en échec sur plus de
+  `--max-judge-failure-rate` des réponses, la commande se termine en code 2.
+
+Les réponses courtes sont notées comme les autres. Une réponse vide n'est pas
+envoyée aux juges (`empty_response`, sans score).
+
+Le provider : avec `allow_fallbacks=False` et un seul provider épinglé,
+OpenRouter ne peut pas router ailleurs ; un provider indisponible donne une
+erreur, donc un jury incomplet. Quand OpenRouter ne renvoie pas le nom du
+provider, la ligne indique `pinned_fallback` (provider supposé, non observé) ;
+le résumé compte ces cas par juge.
+"""
+
 from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import Counter
+import random
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -10,19 +43,84 @@ from healthbench_judges.config import get_settings, load_env
 from healthbench_judges.dataset import index_healthbench_by_prompt_id
 from healthbench_judges.exam import ExamLookup, load_meta_by_id, lookup_exam_item
 from healthbench_judges.graph import build_graph, make_graph_input
+from healthbench_judges.instrument import jury_fingerprint
 from healthbench_judges.jsonl_io import append_jsonl, read_jsonl, write_jsonl
 from healthbench_judges.metrics import json_failure_rates, mean
 from healthbench_judges.scoring import fused_as_dict, fuse_judge_votes
 
 DEFAULT_CONCURRENCY = 8
+DEFAULT_SEED = 0
+DEFAULT_RETRY_PASSES = 1
+DEFAULT_MAX_JUDGE_FAILURE_RATE = 0.05
+PAUSE_AFTER_CONSECUTIVE_FAILURES = 5
+DEFAULT_PAUSE_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0)
+
+SKIP_INCOMPLETE_JURY = "incomplete_jury"
+SKIP_EMPTY_RESPONSE = "empty_response"
+RETRYABLE_SKIP_REASONS = frozenset(
+    {SKIP_INCOMPLETE_JURY, "no_judge_votes", "unresolved_criteria"}
+)
+
+EXIT_JUDGE_FAILURE_RATE = 2
+EXIT_CAMPAIGN_STOPPED = 3
 
 
-def _done_ids(path: Path) -> set[int]:
-    done: set[int] = set()
-    for row in read_jsonl(path):
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _skip_reason_of(row: dict[str, Any]) -> str | None:
+    fused = row.get("fused") or {}
+    return fused.get("skip_reason")
+
+
+def is_done(row: dict[str, Any]) -> bool:
+    """Une ligne est définitive sauf si son motif de saut est à retenter."""
+    return _skip_reason_of(row) not in RETRYABLE_SKIP_REASONS
+
+
+def latest_rows_by_id(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Le fichier est en ajout seul : pour un id, la dernière ligne fait foi."""
+    latest: dict[int, dict[str, Any]] = {}
+    for row in rows:
         if "id" in row:
-            done.add(int(row["id"]))
-    return done
+            latest[int(row["id"])] = row
+    return latest
+
+
+def check_resume_fingerprint(path: Path, fingerprint: str) -> None:
+    found = {row.get("jury_fingerprint") for row in read_jsonl(path)}
+    if found and found != {fingerprint}:
+        shown = ", ".join(sorted(str(item) for item in found))
+        raise SystemExit(
+            f"{path} : déjà noté avec une autre empreinte de jury ({shown}) ; "
+            f"empreinte courante {fingerprint}. Le jury a changé (prompt, modèles, "
+            "providers, mode, température ou fusion). Reprendre ici mélangerait "
+            "deux instruments : utiliser un autre --out-dir."
+        )
+
+
+def expected_judge_ids(settings: Any) -> list[str]:
+    return [f"judge_{index}" for index in range(len(settings.judge_models))]
+
+
+def incomplete_judges(
+    judge_outputs: list[dict[str, Any]], expected_ids: list[str]
+) -> list[str]:
+    """Juges absents, en erreur, partiels ou sans provider."""
+    by_id = {str(output.get("judge_id")): output for output in judge_outputs}
+    bad: list[str] = []
+    for judge_id in expected_ids:
+        output = by_id.get(judge_id)
+        if (
+            output is None
+            or output.get("error")
+            or not (output.get("verdict") or {}).get("results")
+            or output.get("missing_ids")
+            or not output.get("provider")
+        ):
+            bad.append(judge_id)
+    return bad
 
 
 def _skipped_row(
@@ -30,12 +128,15 @@ def _skipped_row(
     *,
     config: str,
     skip_reason: str,
+    fingerprint: str,
 ) -> dict[str, Any]:
     return {
         "id": lookup.item_id,
         "prompt_id": lookup.prompt_id,
         "theme": lookup.theme,
         "config": config,
+        "jury_fingerprint": fingerprint,
+        "scored_at": _now(),
         "fused_score": None,
         "fused": {
             "score": None,
@@ -58,37 +159,108 @@ def _scored_row(
     config: str,
     result: dict[str, Any],
     rubrics: list[dict],
+    fingerprint: str,
+    expected_ids: list[str],
+    response: str,
 ) -> dict[str, Any]:
-    fused = fuse_judge_votes(rubrics, result.get("judge_outputs") or [])
+    outputs = result.get("judge_outputs") or []
+    fused_dict = fused_as_dict(fuse_judge_votes(rubrics, outputs))
+    score = fused_dict["score"]
+    if response.strip():
+        missing = incomplete_judges(outputs, expected_ids)
+        if missing:
+            fused_dict.update(
+                {
+                    "score": None,
+                    "skipped": True,
+                    "skip_reason": SKIP_INCOMPLETE_JURY,
+                    "incomplete_judges": missing,
+                }
+            )
+            score = None
     return {
         "id": lookup.item_id,
         "prompt_id": lookup.prompt_id,
         "theme": lookup.theme,
         "config": config,
-        "fused_score": fused.score,
-        "fused": fused_as_dict(fused),
+        "jury_fingerprint": fingerprint,
+        "scored_at": _now(),
+        "fused_score": score,
+        "fused": fused_dict,
         "scores": result.get("scores") or {},
-        "judge_outputs": result.get("judge_outputs") or [],
+        "judge_outputs": outputs,
     }
 
 
-def _skip_reason_of(row: dict[str, Any]) -> str | None:
-    fused = row.get("fused") or {}
-    return fused.get("skip_reason")
+def _error_row(
+    lookup: ExamLookup,
+    *,
+    config: str,
+    fingerprint: str,
+    expected_ids: list[str],
+    error: str,
+) -> dict[str, Any]:
+    row = _skipped_row(
+        lookup, config=config, skip_reason=SKIP_INCOMPLETE_JURY, fingerprint=fingerprint
+    )
+    row["fused"]["incomplete_judges"] = list(expected_ids)
+    row["graph_error"] = error
+    return row
+
+
+def provider_source_counts(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    counts: dict[str, Counter] = defaultdict(Counter)
+    for row in rows:
+        for output in row.get("judge_outputs") or []:
+            judge_id = str(output.get("judge_id") or "unknown")
+            counts[judge_id][str(output.get("provider_source") or "none")] += 1
+    return {judge_id: dict(counter) for judge_id, counter in sorted(counts.items())}
+
+
+def judge_failure_rates(
+    rows: list[dict[str, Any]], expected_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Part des réponses (jury sollicité) où chaque juge reste incomplet."""
+    attempted = [
+        row
+        for row in rows
+        if _skip_reason_of(row) not in (SKIP_EMPTY_RESPONSE, "missing_meta",
+                                        "missing_healthbench_example")
+    ]
+    report: dict[str, dict[str, Any]] = {}
+    for judge_id in expected_ids:
+        n_bad = sum(
+            1
+            for row in attempted
+            if judge_id in ((row.get("fused") or {}).get("incomplete_judges") or [])
+        )
+        n = len(attempted)
+        report[judge_id] = {
+            "n": n,
+            "n_incomplete": n_bad,
+            "rate": None if n == 0 else n_bad / n,
+        }
+    return report
 
 
 def summarize_exam_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    scored = [row for row in rows if row.get("fused_score") is not None]
+    latest = list(latest_rows_by_id(rows).values())
+    scored = [row for row in latest if row.get("fused_score") is not None]
     skipped_reasons = Counter(
-        reason for reason in (_skip_reason_of(row) for row in rows) if reason
+        reason for reason in (_skip_reason_of(row) for row in latest) if reason
+    )
+    fingerprints = sorted(
+        {str(row.get("jury_fingerprint")) for row in latest if row.get("jury_fingerprint")}
     )
     return {
-        "n": len(rows),
+        "n": len(latest),
         "n_scored": len(scored),
-        "n_skipped": len(rows) - len(scored),
+        "n_skipped": len(latest) - len(scored),
         "skipped_by_reason": dict(skipped_reasons),
         "mean_fused_score": mean([float(row["fused_score"]) for row in scored]),
-        "json_failures": json_failure_rates(rows),
+        "json_failures": json_failure_rates(latest),
+        "provider_source": provider_source_counts(latest),
+        "jury_fingerprints": fingerprints,
     }
 
 
@@ -97,11 +269,12 @@ def _print_summary(config: str, summary: dict[str, Any]) -> None:
     mean_txt = "n/a" if mean_score is None else f"{mean_score:.4f}"
     print(
         f"{config}: scored={summary['n_scored']} skipped={summary['n_skipped']} "
-        f"mean_fused_score={mean_txt}"
+        f"mean_fused_score={mean_txt} jury={','.join(summary['jury_fingerprints'])}"
     )
     if summary["skipped_by_reason"]:
         print(f"  skip_reason: {summary['skipped_by_reason']}")
     failures = summary.get("json_failures") or {}
+    sources = summary.get("provider_source") or {}
     if not failures:
         print("  judges: none")
         return
@@ -110,16 +283,79 @@ def _print_summary(config: str, summary: dict[str, Any]) -> None:
             f"  {judge_id} ({stats.get('model')}): "
             f"failed={stats['n_failed']}/{stats['n']} "
             f"partial={stats.get('n_partial', 0)} "
-            f"length={stats.get('n_length_truncated', 0)}"
+            f"length={stats.get('n_length_truncated', 0)} "
+            f"provider_source={sources.get(judge_id, {})}"
         )
 
 
 def write_clinical_adequacy(rows: list[dict[str, Any]], path: Path) -> None:
+    latest = latest_rows_by_id(rows)
     compact = [
-        {"id": int(row["id"]), "clinical_adequacy": row.get("fused_score")}
-        for row in sorted(rows, key=lambda item: int(item["id"]))
+        {
+            "id": item_id,
+            "clinical_adequacy": latest[item_id].get("fused_score"),
+            "jury_fingerprint": latest[item_id].get("jury_fingerprint"),
+        }
+        for item_id in sorted(latest)
     ]
     write_jsonl(path, compact)
+
+
+def interleaved_tasks(
+    pending_by_config: dict[str, dict[int, dict[str, Any]]], seed: int
+) -> list[tuple[str, dict[str, Any]]]:
+    """Par id croissant ; pour chaque id, les configs dans un ordre tiré au hasard."""
+    configs = list(pending_by_config)
+    all_ids = sorted(set().union(*(set(rows) for rows in pending_by_config.values())))
+    tasks: list[tuple[str, dict[str, Any]]] = []
+    for item_id in all_ids:
+        order = list(configs)
+        random.Random(f"{seed}:{item_id}").shuffle(order)
+        for config in order:
+            row = pending_by_config[config].get(item_id)
+            if row is not None:
+                tasks.append((config, row))
+    return tasks
+
+
+@dataclass
+class CircuitBreaker:
+    """Pause globale après `threshold` jurys incomplets d'affilée ; arrêt après la dernière pause."""
+
+    pause_seconds: tuple[float, ...]
+    threshold: int = PAUSE_AFTER_CONSECUTIVE_FAILURES
+    consecutive: int = 0
+    n_pauses: int = 0
+    stopped: bool = False
+    pausing: bool = False
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        self.gate.set()
+
+    def record(self, complete: bool) -> float | None:
+        """Renvoie la durée de pause à observer, ou None."""
+        if complete:
+            self.consecutive = 0
+            return None
+        self.consecutive += 1
+        if self.consecutive < self.threshold or self.pausing or self.stopped:
+            return None
+        if self.n_pauses >= len(self.pause_seconds):
+            self.stopped = True
+            self.gate.set()
+            return None
+        delay = self.pause_seconds[self.n_pauses]
+        self.n_pauses += 1
+        self.pausing = True
+        self.gate.clear()
+        return delay
+
+    async def pause(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self.consecutive = 0
+        self.pausing = False
+        self.gate.set()
 
 
 async def run_exam(
@@ -129,90 +365,157 @@ async def run_exam(
     out_dir: Path,
     concurrency: int = DEFAULT_CONCURRENCY,
     judge_mode: str | None = None,
-) -> dict[str, dict[str, Any]]:
+    seed: int = DEFAULT_SEED,
+    retry_passes: int = DEFAULT_RETRY_PASSES,
+    pause_seconds: tuple[float, ...] = DEFAULT_PAUSE_SECONDS,
+    max_judge_failure_rate: float = DEFAULT_MAX_JUDGE_FAILURE_RATE,
+) -> dict[str, Any]:
     load_env()
     settings = get_settings()
+    mode = judge_mode or settings.judge_mode
+    fingerprint = jury_fingerprint(settings, mode)
+    expected_ids = expected_judge_ids(settings)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    configs = [path.stem for path in response_paths]
+    if len(set(configs)) != len(configs):
+        raise SystemExit(f"noms de config en double : {configs}")
+    output_paths = {name: out_dir / f"{name}.jsonl" for name in configs}
+    for path in output_paths.values():
+        check_resume_fingerprint(path, fingerprint)
+
+    source_by_config: dict[str, dict[int, dict[str, Any]]] = {
+        path.stem: latest_rows_by_id(read_jsonl(path)) for path in response_paths
+    }
+    print(f"jury_fingerprint={fingerprint} mode={mode} concurrency={concurrency}")
 
     meta_by_id = load_meta_by_id(read_jsonl(meta_path))
-    examples_by_prompt = index_healthbench_by_prompt_id("full")
+    examples_by_prompt = None
     graph = None
-    mode = judge_mode or settings.judge_mode
-    out_dir.mkdir(parents=True, exist_ok=True)
-    summaries: dict[str, dict[str, Any]] = {}
+    breaker = CircuitBreaker(pause_seconds=tuple(pause_seconds))
+    lock = asyncio.Lock()
 
-    for response_path in response_paths:
-        config = response_path.stem
-        output_path = out_dir / f"{config}.jsonl"
-        compact_path = out_dir / f"{config}_clinical_adequacy.jsonl"
-        source_rows = read_jsonl(response_path)
-        done = _done_ids(output_path)
-        pending = [
-            row for row in source_rows if int(row["id"]) not in done
-        ]
-        print(
-            f"{config}: source={len(source_rows)} already_done={len(done)} "
-            f"remaining={len(pending)} mode={mode} concurrency={concurrency}"
-        )
-
-        if pending:
-            if not settings.openrouter_api_key:
-                raise SystemExit(
-                    "OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key."
+    async def process(config: str, row: dict[str, Any]) -> None:
+        async with semaphore:
+            await breaker.gate.wait()
+            if breaker.stopped:
+                return
+            item_id = int(row["id"])
+            response = str(row.get("response") or "")
+            lookup = lookup_exam_item(item_id, meta_by_id, examples_by_prompt)
+            if lookup.skip_reason or lookup.example is None:
+                out_row = _skipped_row(
+                    lookup,
+                    config=config,
+                    skip_reason=lookup.skip_reason or "missing_healthbench_example",
+                    fingerprint=fingerprint,
                 )
-            if graph is None:
-                graph = build_graph(settings)
-            semaphore = asyncio.Semaphore(max(1, concurrency))
-            lock = asyncio.Lock()
+            else:
+                graph_input = make_graph_input(
+                    [turn.model_dump() for turn in lookup.example.prompt],
+                    [item.model_dump() for item in lookup.example.rubrics],
+                    response=response,
+                    judge_mode=mode,
+                )
+                try:
+                    result = await graph.ainvoke(graph_input)
+                    out_row = _scored_row(
+                        lookup,
+                        config=config,
+                        result=result,
+                        rubrics=graph_input["rubrics"],
+                        fingerprint=fingerprint,
+                        expected_ids=expected_ids,
+                        response=response,
+                    )
+                except Exception as exc:  # le graphe ne doit pas tuer la campagne
+                    out_row = _error_row(
+                        lookup,
+                        config=config,
+                        fingerprint=fingerprint,
+                        expected_ids=expected_ids,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+        async with lock:
+            append_jsonl(output_paths[config], out_row)
+            reason = _skip_reason_of(out_row)
+            score = out_row.get("fused_score")
+            score_txt = "n/a" if score is None else f"{score:.3f}"
+            print(f"  [{config} id={out_row['id']}] score={score_txt} skip={reason}")
+            delay = breaker.record(reason != SKIP_INCOMPLETE_JURY)
+            if breaker.stopped:
+                print("  ARRÊT : jurys incomplets persistants après toutes les pauses.")
+        if delay is not None:
+            print(f"  PAUSE {delay:.0f}s : {breaker.threshold} jurys incomplets d'affilée.")
+            await breaker.pause(delay)
 
-            async def process(
-                row: dict[str, Any],
-                config_name: str = config,
-                dest: Path = output_path,
-            ) -> None:
-                async with semaphore:
-                    item_id = int(row["id"])
-                    lookup = lookup_exam_item(item_id, meta_by_id, examples_by_prompt)
-                    if lookup.skip_reason or lookup.example is None:
-                        out_row = _skipped_row(
-                            lookup,
-                            config=config_name,
-                            skip_reason=lookup.skip_reason or "missing_healthbench_example",
-                        )
-                    else:
-                        graph_input = make_graph_input(
-                            [turn.model_dump() for turn in lookup.example.prompt],
-                            [item.model_dump() for item in lookup.example.rubrics],
-                            response=str(row.get("response") or ""),
-                            judge_mode=mode,
-                        )
-                        result = await graph.ainvoke(graph_input)
-                        out_row = _scored_row(
-                            lookup,
-                            config=config_name,
-                            result=result,
-                            rubrics=graph_input["rubrics"],
-                        )
-                    async with lock:
-                        append_jsonl(dest, out_row)
-                        reason = _skip_reason_of(out_row)
-                        score = out_row.get("fused_score")
-                        score_txt = "n/a" if score is None else f"{score:.3f}"
-                        print(
-                            f"  [{config_name} id={out_row['id']}] "
-                            f"score={score_txt} skip={reason}"
-                        )
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+    for pass_index in range(1 + max(0, retry_passes)):
+        pending_by_config: dict[str, dict[int, dict[str, Any]]] = {}
+        n_pending = 0
+        for config in configs:
+            done = {
+                item_id
+                for item_id, row in latest_rows_by_id(read_jsonl(output_paths[config])).items()
+                if is_done(row)
+            }
+            pending = {
+                item_id: row
+                for item_id, row in source_by_config[config].items()
+                if item_id not in done
+            }
+            pending_by_config[config] = pending
+            n_pending += len(pending)
+            print(
+                f"{config}: source={len(source_by_config[config])} "
+                f"done={len(done)} pending={len(pending)} (passe {pass_index + 1})"
+            )
+        if n_pending == 0:
+            break
+        if not settings.openrouter_api_key:
+            raise SystemExit(
+                "OPENROUTER_API_KEY is not set. Copy .env.example to .env and add your key."
+            )
+        if graph is None:
+            graph = build_graph(settings)
+        if examples_by_prompt is None:
+            examples_by_prompt = index_healthbench_by_prompt_id("full")
+        tasks = interleaved_tasks(pending_by_config, seed)
+        await asyncio.gather(*(process(config, row) for config, row in tasks))
+        if breaker.stopped:
+            break
 
-            await asyncio.gather(*(process(row) for row in pending))
-
-        rows = read_jsonl(output_path)
+    summaries: dict[str, dict[str, Any]] = {}
+    all_latest: list[dict[str, Any]] = []
+    for config in configs:
+        rows = read_jsonl(output_paths[config])
+        compact_path = out_dir / f"{config}_clinical_adequacy.jsonl"
         write_clinical_adequacy(rows, compact_path)
         summary = summarize_exam_rows(rows)
         summaries[config] = summary
+        all_latest.extend(latest_rows_by_id(rows).values())
         _print_summary(config, summary)
-        print(f"  wrote {output_path}")
+        print(f"  wrote {output_paths[config]}")
         print(f"  wrote {compact_path}")
 
-    return summaries
+    failure_rates = judge_failure_rates(all_latest, expected_ids)
+    alerts = {
+        judge_id: stats
+        for judge_id, stats in failure_rates.items()
+        if stats["rate"] is not None and stats["rate"] > max_judge_failure_rate
+    }
+    for judge_id, stats in failure_rates.items():
+        rate_txt = "n/a" if stats["rate"] is None else f"{stats['rate']:.1%}"
+        print(f"  {judge_id}: incomplet {stats['n_incomplete']}/{stats['n']} ({rate_txt})")
+    return {
+        "jury_fingerprint": fingerprint,
+        "judge_mode": mode,
+        "configs": summaries,
+        "judge_failure_rates": failure_rates,
+        "failure_alerts": alerts,
+        "stopped": breaker.stopped,
+        "n_pauses": breaker.n_pauses,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -239,17 +542,50 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("grid", "per_criterion"),
         default=None,
     )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Graine de l'ordre des configs pour chaque id",
+    )
+    parser.add_argument(
+        "--retry-passes",
+        type=int,
+        default=DEFAULT_RETRY_PASSES,
+        help="Passes supplémentaires sur les jurys incomplets",
+    )
+    parser.add_argument(
+        "--max-judge-failure-rate",
+        type=float,
+        default=DEFAULT_MAX_JUDGE_FAILURE_RATE,
+        help="Au-delà, code de sortie 2 (jury dégradé)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    asyncio.run(
+    result = asyncio.run(
         run_exam(
             response_paths=list(args.responses),
             meta_path=args.meta,
             out_dir=args.out_dir,
             concurrency=args.concurrency,
             judge_mode=args.judge_mode,
+            seed=args.seed,
+            retry_passes=args.retry_passes,
+            max_judge_failure_rate=args.max_judge_failure_rate,
         )
     )
+    if result["stopped"]:
+        print(
+            "Campagne arrêtée (jurys incomplets persistants). Les lignes écrites sont "
+            "gardées : relancer la même commande plus tard pour reprendre."
+        )
+        raise SystemExit(EXIT_CAMPAIGN_STOPPED)
+    if result["failure_alerts"]:
+        print(
+            "Jury dégradé : taux d'échec au-dessus du seuil pour "
+            f"{sorted(result['failure_alerts'])}. Ne pas lancer Richter sans examen."
+        )
+        raise SystemExit(EXIT_JUDGE_FAILURE_RATE)
