@@ -124,15 +124,16 @@ def coverage(rows: list[dict[str, Any]], prompt_ids: list[str]) -> dict[str, Any
 
 def format_summary(report: dict[str, Any]) -> str:
     cov = (report.get("coverage") or {}).get("prompts_per_cluster") or {}
+    width = max([len("cluster"), *(len(name) for name in report["clusters"])])
     lines = [
         f"sous-ensemble {report['subset']} : {report['n_rows']} conversations, "
         f"{report['n_rows_with_cluster']} avec au moins un critère consensus, "
         f"{report['n_clusters']} clusters",
-        f"{'cluster':<70} {'conv.':>6} {'textes':>6} {'nos q.':>6}",
+        f"{'cluster':<{width}} {'conv.':>6} {'textes':>6} {'nos q.':>6}",
     ]
     for name, info in report["clusters"].items():
         lines.append(
-            f"{name:<70} {info['n_prompts']:>6} {info['n_distinct_texts']:>6} "
+            f"{name:<{width}} {info['n_prompts']:>6} {info['n_distinct_texts']:>6} "
             f"{cov.get(name, '-') if cov else '-':>6}"
         )
     varying = [n for n, i in report["clusters"].items() if i["n_distinct_texts"] > 1]

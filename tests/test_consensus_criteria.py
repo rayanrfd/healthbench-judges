@@ -84,6 +84,10 @@ class MainTests(unittest.TestCase):
             self.assertEqual(report["n_clusters"], 2)
             self.assertEqual(report["coverage"]["n_found"], 2)
             self.assertIn("ATTENTION", printed.getvalue())
+            # Les colonnes restent séparées même pour le nom de cluster le plus long.
+            header = next(l for l in printed.getvalue().splitlines() if l.startswith("cluster"))
+            row = next(l for l in printed.getvalue().splitlines() if l.startswith(EMERGENT))
+            self.assertEqual(len(header), len(row))
 
             with mock.patch.object(cc, "_download", return_value=str(source)):
                 with self.assertRaises(SystemExit):
