@@ -12,9 +12,15 @@ Garanties pour le test de Richter (même instrument des deux côtés) :
   dans un ordre tiré au hasard (graine fixe). Une dérive du provider dans le
   temps touche alors les deux côtés de la même façon. Chaque ligne est
   horodatée (`scored_at`).
-- **Pauses** : après plusieurs jurys incomplets d'affilée, toute la campagne
-  se met en pause puis reprend. Après la dernière pause, elle s'arrête proprement
-  (code 3) ; relancer la même commande reprend là où elle s'est arrêtée.
+- **Pauses** : après plusieurs jurys incomplets d'affilée *dus à une panne
+  passagère* (429, 5xx, délai dépassé), toute la campagne se met en pause puis
+  reprend. Après la dernière pause, elle s'arrête proprement (code 3) ;
+  relancer la même commande reprend là où elle s'est arrêtée.
+- **Échecs déterministes** : un juge dont la sortie est tronquée
+  (`finish_reason=length`) ou sans JSON exploitable échouera de nouveau à
+  l'identique. Ces échecs ne déclenchent ni pause ni nouvelle passe ; si un juge
+  y échoue sur plus de 20 % des réponses (après au moins 20 réponses), la
+  campagne s'arrête tout de suite (code 2) au lieu de brûler des appels.
 - **Taux d'échec** : si un juge reste en échec sur plus de
   `--max-judge-failure-rate` des réponses, la commande se termine en code 2.
 
@@ -67,6 +73,12 @@ SKIP_EMPTY_RESPONSE = "empty_response"
 RETRYABLE_SKIP_REASONS = frozenset(
     {SKIP_INCOMPLETE_JURY, "no_judge_votes", "unresolved_criteria"}
 )
+
+EARLY_STOP_MIN_ATTEMPTS = 20
+EARLY_STOP_RATE = 0.20
+DETERMINISTIC_MARKERS = ("no parseable judge JSON",)
+KIND_TRANSIENT = "transient"
+KIND_DETERMINISTIC = "deterministic"
 
 EXIT_JUDGE_FAILURE_RATE = 2
 EXIT_CAMPAIGN_STOPPED = 3
@@ -130,6 +142,32 @@ def incomplete_judges(
     return bad
 
 
+def judge_failure_kinds(
+    judge_outputs: list[dict[str, Any]], expected_ids: list[str]
+) -> dict[str, str]:
+    """Pour chaque juge incomplet : `deterministic` (sortie tronquée ou sans JSON
+    exploitable, un nouvel essai échouera pareil) ou `transient` (panne, 429, délai)."""
+    by_id = {str(output.get("judge_id")): output for output in judge_outputs}
+    kinds: dict[str, str] = {}
+    for judge_id in incomplete_judges(judge_outputs, expected_ids):
+        output = by_id.get(judge_id) or {}
+        error = str(output.get("error") or "")
+        deterministic = (
+            output.get("finish_reason") == "length"
+            or bool(output.get("missing_ids"))
+            or any(marker in error for marker in DETERMINISTIC_MARKERS)
+        )
+        kinds[judge_id] = KIND_DETERMINISTIC if deterministic else KIND_TRANSIENT
+    return kinds
+
+
+def overall_failure_kind(kinds: dict[str, str]) -> str | None:
+    """`transient` dès qu'un juge a eu une panne passagère, sinon `deterministic`."""
+    if not kinds:
+        return None
+    return KIND_TRANSIENT if KIND_TRANSIENT in kinds.values() else KIND_DETERMINISTIC
+
+
 def _skipped_row(
     lookup: ExamLookup,
     *,
@@ -176,12 +214,15 @@ def _scored_row(
     if response.strip():
         missing = incomplete_judges(outputs, expected_ids)
         if missing:
+            kinds = judge_failure_kinds(outputs, expected_ids)
             fused_dict.update(
                 {
                     "score": None,
                     "skipped": True,
                     "skip_reason": SKIP_INCOMPLETE_JURY,
                     "incomplete_judges": missing,
+                    "failure_kinds": kinds,
+                    "failure_kind": overall_failure_kind(kinds),
                 }
             )
             score = None
@@ -211,6 +252,8 @@ def _error_row(
         lookup, config=config, skip_reason=SKIP_INCOMPLETE_JURY, fingerprint=fingerprint
     )
     row["fused"]["incomplete_judges"] = list(expected_ids)
+    row["fused"]["failure_kinds"] = {judge_id: KIND_TRANSIENT for judge_id in expected_ids}
+    row["fused"]["failure_kind"] = KIND_TRANSIENT
     row["graph_error"] = error
     return row
 
@@ -340,10 +383,16 @@ class CircuitBreaker:
     def __post_init__(self) -> None:
         self.gate.set()
 
-    def record(self, complete: bool) -> float | None:
-        """Renvoie la durée de pause à observer, ou None."""
+    def record(self, complete: bool, *, deterministic: bool = False) -> float | None:
+        """Renvoie la durée de pause à observer, ou None.
+
+        Un échec déterministe (sortie tronquée) ne compte pas : attendre ne
+        change rien, et il ne doit pas non plus remettre le compteur à zéro.
+        """
         if complete:
             self.consecutive = 0
+            return None
+        if deterministic:
             return None
         self.consecutive += 1
         if self.consecutive < self.threshold or self.pausing or self.stopped:
@@ -377,6 +426,8 @@ async def run_exam(
     pause_seconds: tuple[float, ...] = DEFAULT_PAUSE_SECONDS,
     max_judge_failure_rate: float = DEFAULT_MAX_JUDGE_FAILURE_RATE,
     fixed_grid_path: Path | None = None,
+    early_stop_min_attempts: int = EARLY_STOP_MIN_ATTEMPTS,
+    early_stop_rate: float = EARLY_STOP_RATE,
 ) -> dict[str, Any]:
     missing = [str(path) for path in [*response_paths, meta_path] if not Path(path).is_file()]
     if missing:
@@ -412,11 +463,14 @@ async def run_exam(
     graph = None
     breaker = CircuitBreaker(pause_seconds=tuple(pause_seconds))
     lock = asyncio.Lock()
+    attempted_by_judge: Counter = Counter()
+    deterministic_by_judge: Counter = Counter()
+    early_stop: dict[str, float] = {}
 
     async def process(config: str, row: dict[str, Any]) -> None:
         async with semaphore:
             await breaker.gate.wait()
-            if breaker.stopped:
+            if breaker.stopped or early_stop:
                 return
             item_id = int(row["id"])
             response = str(row.get("response") or "")
@@ -462,7 +516,30 @@ async def run_exam(
             score = out_row.get("fused_score")
             score_txt = "n/a" if score is None else f"{score:.3f}"
             print(f"  [{config} id={out_row['id']}] score={score_txt} skip={reason}")
-            delay = breaker.record(reason != SKIP_INCOMPLETE_JURY)
+            fused_out = out_row.get("fused") or {}
+            if reason in (None, SKIP_INCOMPLETE_JURY):
+                kinds = fused_out.get("failure_kinds") or {}
+                for judge_id in expected_ids:
+                    attempted_by_judge[judge_id] += 1
+                    if kinds.get(judge_id) == KIND_DETERMINISTIC:
+                        deterministic_by_judge[judge_id] += 1
+                for judge_id in expected_ids:
+                    n_tried = attempted_by_judge[judge_id]
+                    rate = deterministic_by_judge[judge_id] / n_tried
+                    if (
+                        n_tried >= early_stop_min_attempts
+                        and rate > early_stop_rate
+                        and judge_id not in early_stop
+                    ):
+                        early_stop[judge_id] = rate
+                        print(
+                            f"  ARRÊT ANTICIPÉ : {judge_id} échoue de façon répétée "
+                            f"({rate:.0%} sur {n_tried} réponses, sortie tronquée ou sans JSON)."
+                        )
+            delay = breaker.record(
+                reason != SKIP_INCOMPLETE_JURY,
+                deterministic=fused_out.get("failure_kind") == KIND_DETERMINISTIC,
+            )
             if breaker.stopped:
                 print("  ARRÊT : jurys incomplets persistants après toutes les pauses.")
         if delay is not None:
@@ -479,10 +556,17 @@ async def run_exam(
                 for item_id, row in latest_rows_by_id(read_jsonl(output_paths[config])).items()
                 if is_done(row)
             }
+            hopeless = set()
+            if pass_index > 0:
+                hopeless = {
+                    item_id
+                    for item_id, row in latest_rows_by_id(read_jsonl(output_paths[config])).items()
+                    if (row.get("fused") or {}).get("failure_kind") == KIND_DETERMINISTIC
+                }
             pending = {
                 item_id: row
                 for item_id, row in source_by_config[config].items()
-                if item_id not in done
+                if item_id not in done and item_id not in hopeless
             }
             pending_by_config[config] = pending
             n_pending += len(pending)
@@ -502,7 +586,7 @@ async def run_exam(
             examples_by_prompt = index_healthbench_by_prompt_id("full")
         tasks = interleaved_tasks(pending_by_config, seed)
         await asyncio.gather(*(process(config, row) for config, row in tasks))
-        if breaker.stopped:
+        if breaker.stopped or early_stop:
             break
 
     summaries: dict[str, dict[str, Any]] = {}
@@ -537,6 +621,7 @@ async def run_exam(
         "failure_alerts": alerts,
         "stopped": breaker.stopped,
         "n_pauses": breaker.n_pauses,
+        "early_stop": early_stop,
     }
 
 
@@ -612,6 +697,13 @@ def main(argv: list[str] | None = None) -> None:
             "gardées : relancer la même commande plus tard pour reprendre."
         )
         raise SystemExit(EXIT_CAMPAIGN_STOPPED)
+    if result.get("early_stop"):
+        print(
+            "Arrêt anticipé : sortie tronquée ou sans JSON exploitable sur trop de réponses "
+            f"pour {sorted(result['early_stop'])}. Corriger ce juge (max_tokens, raisonnement, "
+            "format de la grille) avant de relancer ; les lignes écrites sont gardées."
+        )
+        raise SystemExit(EXIT_JUDGE_FAILURE_RATE)
     if result["failure_alerts"]:
         print(
             "Jury dégradé : taux d'échec au-dessus du seuil pour "

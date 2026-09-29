@@ -97,6 +97,29 @@ class FakeGraph:
         }
 
 
+class TruncatingGraph(FakeGraph):
+    """judge_0 rend une sortie tronquée (finish_reason=length) pour les clés de `truncated`."""
+
+    def __init__(self, truncated=frozenset()) -> None:
+        super().__init__()
+        self.truncated = set(truncated)
+
+    async def ainvoke(self, graph_input: dict) -> dict:
+        result = await super().ainvoke(graph_input)
+        config, _, raw_id = graph_input["response"].split(" ")
+        if (config, int(raw_id)) in self.truncated:
+            result["judge_outputs"][0] = {
+                "judge_id": "judge_0",
+                "model": "judge_0",
+                "error": "judge_0 returned no parseable judge JSON (finish_reason=length)",
+                "verdict": {"results": []},
+                "missing_ids": [],
+                "finish_reason": "length",
+                "provider": None,
+            }
+        return result
+
+
 def _write_inputs(tmp: Path, ids=IDS) -> tuple[list[Path], Path]:
     responses_dir = tmp / "responses"
     responses_dir.mkdir()
@@ -192,6 +215,53 @@ class RunExamTests(unittest.IsolatedAsyncioTestCase):
             compact = {row["id"]: row for row in _rows(tmp / "out" / "b_hb_clinical_adequacy.jsonl")}
             self.assertIsNone(compact[2]["clinical_adequacy"])
             self.assertEqual(compact[3]["clinical_adequacy"], 1.0)
+
+    async def test_truncated_judge_neither_pauses_nor_is_retried(self) -> None:
+        """Sortie tronquée : aucune pause (n_pauses == 0), pas de nouvelle passe."""
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            graph = TruncatingGraph(truncated={("a_hb", i) for i in IDS})
+            result = await self._run(tmp, graph, retry_passes=2)
+            self.assertEqual(result["n_pauses"], 0)
+            self.assertFalse(result["stopped"])
+            self.assertEqual(result["early_stop"], {})
+            self.assertEqual(sorted(graph.calls).count(("a_hb", 0)), 1)  # pas réessayé
+            row = _rows(tmp / "out" / "a_hb.jsonl")[0]
+            self.assertEqual(row["fused"]["failure_kind"], "deterministic")
+            self.assertEqual(row["fused"]["failure_kinds"], {"judge_0": "deterministic"})
+            self.assertIsNone(row["fused_score"])
+            for config in ("a_bis_hb", "b_hb"):
+                compact = _rows(tmp / "out" / f"{config}_clinical_adequacy.jsonl")
+                self.assertTrue(all(item["clinical_adequacy"] == 1.0 for item in compact))
+
+    async def test_repeated_truncation_stops_early_with_few_calls(self) -> None:
+        ids = tuple(range(30))
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            graph = TruncatingGraph(truncated={(config, i) for config in CONFIGS for i in ids})
+            result = await self._run(
+                tmp,
+                graph,
+                inputs=_write_inputs(tmp, ids),
+                examples=_examples(ids),
+                early_stop_min_attempts=20,
+                early_stop_rate=0.2,
+            )
+            self.assertEqual(set(result["early_stop"]), {"judge_0"})
+            self.assertEqual(result["n_pauses"], 0)
+            self.assertGreaterEqual(len(graph.calls), 20)
+            self.assertLess(len(graph.calls), len(CONFIGS) * len(ids))
+
+    async def test_transient_failures_still_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            ids = tuple(range(3))
+            graph = FakeGraph(fail={(config, i) for config in CONFIGS for i in ids}, fail_times=None)
+            result = await self._run(
+                tmp, graph, inputs=_write_inputs(tmp, ids), examples=_examples(ids), retry_passes=0
+            )
+            self.assertGreaterEqual(result["n_pauses"], 1)
+            self.assertEqual(result["early_stop"], {})
 
     async def test_missing_input_file_stops_before_any_call(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
