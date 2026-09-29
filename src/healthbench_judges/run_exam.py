@@ -378,6 +378,9 @@ async def run_exam(
     max_judge_failure_rate: float = DEFAULT_MAX_JUDGE_FAILURE_RATE,
     fixed_grid_path: Path | None = None,
 ) -> dict[str, Any]:
+    missing = [str(path) for path in [*response_paths, meta_path] if not Path(path).is_file()]
+    if missing:
+        raise SystemExit(f"fichier(s) introuvable(s) : {', '.join(missing)}")
     load_env()
     settings = get_settings()
     mode = judge_mode or settings.judge_mode

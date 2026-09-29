@@ -193,6 +193,19 @@ class RunExamTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(compact[2]["clinical_adequacy"])
             self.assertEqual(compact[3]["clinical_adequacy"], 1.0)
 
+    async def test_missing_input_file_stops_before_any_call(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            paths, meta = _write_inputs(tmp)
+            graph = FakeGraph()
+            with self.assertRaises(SystemExit) as ctx:
+                await self._run(tmp, graph, inputs=([tmp / "path" / "a_hb.jsonl", *paths[1:]], meta))
+            self.assertIn("introuvable", str(ctx.exception))
+            with self.assertRaises(SystemExit):
+                await self._run(tmp, graph, inputs=(paths, tmp / "absent_meta.jsonl"))
+            self.assertEqual(graph.calls, [])
+            self.assertFalse((tmp / "out").exists())
+
     async def test_resume_skips_done_rows(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
