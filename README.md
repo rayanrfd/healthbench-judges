@@ -24,7 +24,7 @@ Set `OPENROUTER_API_KEY` in `.env`. Create a key at [openrouter.ai/settings/keys
 |---|---|---|
 | `JUDGE_TEMPERATURE` | `0.0` | Judges are deterministic at the sampling level. |
 | `MAX_TOKENS` | `4096` | Generator only. |
-| `JUDGE_MAX_TOKENS` | `16000` | Judges; long rubrics otherwise truncate (`finish_reason=length`). |
+| `JUDGE_MAX_TOKENS` | `32000` | Judges; long rubrics otherwise truncate (`finish_reason=length`). 16000 truncated on the 34-criterion fixed grid. |
 | `JUDGE_MAX_ATTEMPTS` | `3` | Retries on exception, empty JSON, or missing criterion ids (backoff 1s, 2s). |
 | `JUDGE_PROVIDERS` | *(requis)* | JSON `model_id → [un seul slug]`. Envoyé à OpenRouter en `provider.order` avec `allow_fallbacks: false`. Erreur au démarrage si un juge n'est pas épinglé. |
 | `JUDGE_MODE` | `grid` | `grid`: one call per judge with the full rubric. `per_criterion`: one call per criterion (re-indexed). |
@@ -32,7 +32,7 @@ Set `OPENROUTER_API_KEY` in `.env`. Create a key at [openrouter.ai/settings/keys
 Example provider pin:
 
 ```bash
-JUDGE_PROVIDERS='{"z-ai/glm-5.3-flash":["z-ai/fp8"],"deepseek/deepseek-v4.1-flash":["deepseek"],"google/gemini-3.1-flash-lite":["google-ai-studio"]}'
+JUDGE_PROVIDERS='{"qwen/qwen3.5-plus-02-15":["alibaba"],"deepseek/deepseek-v4.1-flash":["deepseek"],"google/gemini-3.1-flash-lite":["google-ai-studio"]}'
 ```
 
 ## Fetch HealthBench

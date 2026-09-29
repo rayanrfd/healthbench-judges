@@ -5,12 +5,12 @@ import unittest
 from healthbench_judges.config import get_settings, pinned_judge_providers
 
 MODELS = (
-    "z-ai/glm-5.3-flash",
+    "qwen/qwen3.5-plus-02-15",
     "deepseek/deepseek-v4.1-flash",
     "google/gemini-3.1-flash-lite",
 )
 PINNED = {
-    "z-ai/glm-5.3-flash": ["z-ai/fp8"],
+    "qwen/qwen3.5-plus-02-15": ["alibaba"],
     "deepseek/deepseek-v4.1-flash": ["deepseek"],
     "google/gemini-3.1-flash-lite": ["google-ai-studio"],
 }
@@ -19,11 +19,11 @@ PINNED = {
 class PinnedProviderTests(unittest.TestCase):
     def test_accepts_one_slug_per_judge(self) -> None:
         cleaned = pinned_judge_providers(MODELS, PINNED)
-        self.assertEqual(cleaned["z-ai/glm-5.3-flash"], ["z-ai/fp8"])
+        self.assertEqual(cleaned["qwen/qwen3.5-plus-02-15"], ["alibaba"])
 
     def test_rejects_missing_judge(self) -> None:
         incomplete = {
-            "z-ai/glm-5.3-flash": ["z-ai/fp8"],
+            "qwen/qwen3.5-plus-02-15": ["alibaba"],
             "deepseek/deepseek-v4.1-flash": ["deepseek"],
         }
         with self.assertRaises(ValueError) as ctx:
@@ -34,7 +34,7 @@ class PinnedProviderTests(unittest.TestCase):
     def test_rejects_two_slugs_for_one_judge(self) -> None:
         too_many = {
             **PINNED,
-            "z-ai/glm-5.3-flash": ["z-ai/fp8", "together"],
+            "qwen/qwen3.5-plus-02-15": ["alibaba", "together"],
         }
         with self.assertRaises(ValueError) as ctx:
             pinned_judge_providers(MODELS, too_many)

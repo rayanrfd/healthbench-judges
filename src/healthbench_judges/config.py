@@ -66,14 +66,14 @@ class Settings(BaseSettings):
     openrouter_api_key: str = Field(default="", description="OpenRouter API key")
     generator_model: str = "openai/gpt-4.1-mini"
     judge_models: tuple[str, str, str] = (
-        "z-ai/glm-5.3-flash",
+        "qwen/qwen3.5-plus-02-15",
         "deepseek/deepseek-v4.1-flash",
         "google/gemini-3.1-flash-lite",
     )
     generator_temperature: float = 0.2
     judge_temperature: float = 0.0
     max_tokens: int = 4096
-    judge_max_tokens: int = 16000
+    judge_max_tokens: int = 32000
     judge_max_attempts: int = 3
     judge_providers: dict[str, list[str]] = Field(default_factory=dict)
     judge_mode: Literal["grid", "per_criterion"] = "grid"
