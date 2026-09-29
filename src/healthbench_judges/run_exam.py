@@ -18,6 +18,12 @@ Garanties pour le test de Richter (même instrument des deux côtés) :
 - **Taux d'échec** : si un juge reste en échec sur plus de
   `--max-judge-failure-rate` des réponses, la commande se termine en code 2.
 
+Grille fixe (`--fixed-grid data/consensus_criteria.json`) : toutes les
+réponses sont notées avec les mêmes critères HealthBench Consensus (voir
+`fixed_grid.py`) au lieu de la grille propre à chaque conversation. Le hash de
+la grille entre dans l'empreinte du jury. Le modèle testé ne voit jamais la
+grille : elle n'est donnée qu'aux juges.
+
 Les réponses courtes sont notées comme les autres. Une réponse vide n'est pas
 envoyée aux juges (`empty_response`, sans score).
 
@@ -42,6 +48,7 @@ from typing import Any
 from healthbench_judges.config import get_settings, load_env
 from healthbench_judges.dataset import index_healthbench_by_prompt_id
 from healthbench_judges.exam import ExamLookup, load_meta_by_id, lookup_exam_item
+from healthbench_judges.fixed_grid import grid_sha256, load_fixed_grid
 from healthbench_judges.graph import build_graph, make_graph_input
 from healthbench_judges.instrument import jury_fingerprint
 from healthbench_judges.jsonl_io import append_jsonl, read_jsonl, write_jsonl
@@ -369,11 +376,19 @@ async def run_exam(
     retry_passes: int = DEFAULT_RETRY_PASSES,
     pause_seconds: tuple[float, ...] = DEFAULT_PAUSE_SECONDS,
     max_judge_failure_rate: float = DEFAULT_MAX_JUDGE_FAILURE_RATE,
+    fixed_grid_path: Path | None = None,
 ) -> dict[str, Any]:
     load_env()
     settings = get_settings()
     mode = judge_mode or settings.judge_mode
-    fingerprint = jury_fingerprint(settings, mode)
+    fixed_rubrics: list[dict] | None = None
+    fixed_sha: str | None = None
+    if fixed_grid_path is not None:
+        grid = load_fixed_grid(fixed_grid_path)
+        fixed_rubrics = [item.model_dump() for item in grid]
+        fixed_sha = grid_sha256(grid)
+        print(f"grille fixe : {len(grid)} critères, sha256={fixed_sha[:12]}")
+    fingerprint = jury_fingerprint(settings, mode, fixed_grid_sha256=fixed_sha)
     expected_ids = expected_judge_ids(settings)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -413,7 +428,9 @@ async def run_exam(
             else:
                 graph_input = make_graph_input(
                     [turn.model_dump() for turn in lookup.example.prompt],
-                    [item.model_dump() for item in lookup.example.rubrics],
+                    fixed_rubrics
+                    if fixed_rubrics is not None
+                    else [item.model_dump() for item in lookup.example.rubrics],
                     response=response,
                     judge_mode=mode,
                 )
@@ -510,6 +527,8 @@ async def run_exam(
     return {
         "jury_fingerprint": fingerprint,
         "judge_mode": mode,
+        "fixed_grid_sha256": fixed_sha,
+        "n_fixed_criteria": None if fixed_rubrics is None else len(fixed_rubrics),
         "configs": summaries,
         "judge_failure_rates": failure_rates,
         "failure_alerts": alerts,
@@ -560,6 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_JUDGE_FAILURE_RATE,
         help="Au-delà, code de sortie 2 (jury dégradé)",
     )
+    parser.add_argument(
+        "--fixed-grid",
+        type=Path,
+        default=None,
+        help="data/consensus_criteria.json : même grille consensus pour toutes les questions",
+    )
     return parser
 
 
@@ -575,6 +600,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             retry_passes=args.retry_passes,
             max_judge_failure_rate=args.max_judge_failure_rate,
+            fixed_grid_path=args.fixed_grid,
         )
     )
     if result["stopped"]:

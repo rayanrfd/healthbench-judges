@@ -27,10 +27,16 @@ def _source_hash(module: object) -> str:
     return hashlib.sha256(inspect.getsource(module).encode("utf-8")).hexdigest()
 
 
-def jury_instrument(settings: Any, judge_mode: str) -> dict[str, Any]:
-    """Description canonique du jury (JSON-sérialisable)."""
+def jury_instrument(
+    settings: Any, judge_mode: str, *, fixed_grid_sha256: str | None = None
+) -> dict[str, Any]:
+    """Description canonique du jury (JSON-sérialisable).
+
+    `fixed_grid_sha256` n'apparaît que si une grille fixe est utilisée : les
+    empreintes existantes (grilles par question) ne changent pas.
+    """
     providers = getattr(settings, "judge_providers", {}) or {}
-    return {
+    instrument = {
         "judge_models": list(settings.judge_models),
         "judge_providers": {
             str(model): list(providers.get(model) or [])
@@ -43,10 +49,17 @@ def jury_instrument(settings: Any, judge_mode: str) -> dict[str, Any]:
         "prompts_source_sha256": _source_hash(prompts),
         "scoring_source_sha256": _source_hash(scoring),
     }
+    if fixed_grid_sha256 is not None:
+        instrument["fixed_grid_sha256"] = fixed_grid_sha256
+    return instrument
 
 
-def jury_fingerprint(settings: Any, judge_mode: str) -> str:
+def jury_fingerprint(
+    settings: Any, judge_mode: str, *, fixed_grid_sha256: str | None = None
+) -> str:
     payload = json.dumps(
-        jury_instrument(settings, judge_mode), sort_keys=True, ensure_ascii=False
+        jury_instrument(settings, judge_mode, fixed_grid_sha256=fixed_grid_sha256),
+        sort_keys=True,
+        ensure_ascii=False,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:FINGERPRINT_LENGTH]

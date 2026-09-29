@@ -130,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("grid", "per_criterion"),
         default=None,
     )
+    exam_parser.add_argument(
+        "--fixed-grid",
+        default=None,
+        help="data/consensus_criteria.json : même grille consensus pour toutes les questions",
+    )
 
     compare_parser = subparsers.add_parser(
         "compare-judge-modes",
@@ -193,6 +198,8 @@ def main() -> None:
         ]
         if args.judge_mode:
             argv.extend(["--judge-mode", args.judge_mode])
+        if args.fixed_grid:
+            argv.extend(["--fixed-grid", args.fixed_grid])
         run_exam_main(argv)
     elif args.command == "compare-judge-modes":
         compare_modes_main(

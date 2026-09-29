@@ -81,6 +81,10 @@ uv run python scripts/run_exam.py \
 
 Writes `{config}.jsonl` and `{config}_clinical_adequacy.jsonl` (`id`, `clinical_adequacy`). Resume is `(config, id)`.
 
+### Fixed consensus grid
+
+`--fixed-grid data/consensus_criteria.json` grades every response with the same grid: one criterion per HealthBench Consensus cluster (34 criteria, the 3 `*_language` clusters excluded because the meta-eval does not cover them), in alphabetical cluster order. A criterion that does not apply to the question is still voted yes/no; it weighs the same for both configs. The grid hash enters `jury_fingerprint`, so a run with the fixed grid cannot resume a per-question run. Build the JSON first with `python -m healthbench_judges.consensus_criteria`. The tested model never sees the grid.
+
 ## Compare grid vs per-criterion judging
 
 The exam grades the whole rubric in one call (`grid`). Meta-eval grades one criterion per row (`per_criterion`). Measure the gap on `--n` exam rows (default 30, seed 0):
