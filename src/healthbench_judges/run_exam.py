@@ -293,6 +293,34 @@ def judge_failure_rates(
     return report
 
 
+def judge_usage(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Coût, appels, durée et tokens par juge sur TOUTES les lignes écrites
+    (y compris les passes relancées : elles ont été payées)."""
+    acc: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        for output in row.get("judge_outputs") or []:
+            judge_id = str(output.get("judge_id") or "unknown")
+            stats = acc.setdefault(
+                judge_id,
+                {"n_outputs": 0, "n_calls": 0, "cost": 0.0, "output_tokens": 0,
+                 "durations": []},
+            )
+            stats["n_outputs"] += 1
+            stats["n_calls"] += int(output.get("n_calls") or 0)
+            stats["cost"] += float(output.get("cost") or 0.0)
+            stats["output_tokens"] += int(output.get("output_tokens") or 0)
+            if output.get("duration_s") is not None:
+                stats["durations"].append(float(output["duration_s"]))
+    report: dict[str, dict[str, Any]] = {}
+    for judge_id, stats in sorted(acc.items()):
+        durations = stats.pop("durations")
+        stats["cost"] = round(stats["cost"], 6)
+        stats["duration_s_mean"] = mean(durations)
+        stats["duration_s_max"] = max(durations) if durations else None
+        report[judge_id] = stats
+    return report
+
+
 def summarize_exam_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     latest = list(latest_rows_by_id(rows).values())
     scored = [row for row in latest if row.get("fused_score") is not None]
@@ -311,6 +339,7 @@ def summarize_exam_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "json_failures": json_failure_rates(latest),
         "provider_source": provider_source_counts(latest),
         "jury_fingerprints": fingerprints,
+        "judge_usage": judge_usage(rows),
     }
 
 
@@ -335,6 +364,15 @@ def _print_summary(config: str, summary: dict[str, Any]) -> None:
             f"partial={stats.get('n_partial', 0)} "
             f"length={stats.get('n_length_truncated', 0)} "
             f"provider_source={sources.get(judge_id, {})}"
+        )
+    for judge_id, usage in (summary.get("judge_usage") or {}).items():
+        mean_d = usage.get("duration_s_mean")
+        max_d = usage.get("duration_s_max")
+        print(
+            f"  {judge_id} usage: calls={usage['n_calls']} cost={usage['cost']:.4f} "
+            f"tokens={usage['output_tokens']} "
+            f"duration_mean={'n/a' if mean_d is None else f'{mean_d:.1f}s'} "
+            f"duration_max={'n/a' if max_d is None else f'{max_d:.1f}s'}"
         )
 
 

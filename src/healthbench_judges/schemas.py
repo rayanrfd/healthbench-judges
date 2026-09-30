@@ -41,7 +41,13 @@ class JudgeOutput(BaseModel):
     finish_reason: str | None = None
     provider: str | None = None
     provider_source: ProviderSource | None = None
+    # Coût total de toutes les tentatives de ce juge sur cette réponse.
     cost: float | None = None
+    # Appels HTTP lancés, durée cumulée des appels (s), tokens générés : pour
+    # repérer un juge lent ou coûteux. None dans les anciens fichiers.
+    n_calls: int | None = None
+    duration_s: float | None = None
+    output_tokens: int | None = None
     missing_ids: list[int] = Field(default_factory=list)
     duplicate_ids: list[int] = Field(default_factory=list)
     out_of_range_ids: list[int] = Field(default_factory=list)

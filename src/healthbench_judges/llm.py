@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -8,6 +9,11 @@ from healthbench_judges.json_parse import parse_json_object
 from healthbench_judges.schemas import JudgeVerdict, ProviderSource
 
 STRUCTURED_OUTPUT_METHODS = ("function_calling", "json_schema")
+DEFAULT_JUDGE_CALL_TIMEOUT_S = 300.0
+
+
+class JudgeCallTimeout(TimeoutError):
+    """Un appel au juge a dépassé `judge_call_timeout_s` (panne passagère)."""
 
 
 @dataclass(frozen=True)
@@ -17,6 +23,45 @@ class JudgeCallResult:
     provider: str | None = None
     provider_source: ProviderSource | None = None
     cost: float | None = None
+    # Appels HTTP lancés par cette invocation (méthodes structurées + appel brut).
+    # `cost` est la somme de leurs coûts, pas seulement celui du dernier.
+    n_calls: int = 1
+    output_tokens: int | None = None
+
+
+def judge_call_timeout(settings: object) -> float | None:
+    value = getattr(settings, "judge_call_timeout_s", DEFAULT_JUDGE_CALL_TIMEOUT_S)
+    if value is None:
+        return None
+    value = float(value)
+    return value if value > 0 else None
+
+
+async def _with_timeout(awaitable: Any, timeout: float | None, model_name: str) -> Any:
+    if timeout is None:
+        return await awaitable
+    try:
+        return await asyncio.wait_for(awaitable, timeout)
+    except asyncio.TimeoutError as exc:
+        raise JudgeCallTimeout(
+            f"{model_name}: judge call timed out after {timeout:.0f}s"
+        ) from exc
+
+
+def extract_output_tokens(payload: object) -> int | None:
+    raw: object = payload
+    if isinstance(payload, dict):
+        raw = payload.get("raw", payload)
+    usage = getattr(raw, "usage_metadata", None)
+    if usage is None and isinstance(raw, dict):
+        usage = raw.get("usage_metadata")
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get("output_tokens")
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 MISSING_PROVIDER_ERROR = "OpenRouter did not return an upstream provider"
@@ -204,15 +249,22 @@ async def ainvoke_judge_verdict(
     provider: str | None = None
     provider_source: ProviderSource | None = None
     cost: float | None = None
+    output_tokens: int | None = None
+    n_calls = 0
+    timeout = judge_call_timeout(settings)
 
     def _record_metadata(
         extracted_finish: str | None,
         extracted_provider: str | None,
         extracted_cost: float | None,
+        extracted_tokens: int | None = None,
     ) -> None:
-        nonlocal finish_reason, provider, provider_source, cost
+        nonlocal finish_reason, provider, provider_source, cost, output_tokens
         finish_reason = extracted_finish
-        cost = extracted_cost
+        if extracted_cost is not None:
+            cost = (cost or 0.0) + extracted_cost
+        if extracted_tokens is not None:
+            output_tokens = (output_tokens or 0) + extracted_tokens
         if extracted_provider:
             provider = extracted_provider
             provider_source = "observed"
@@ -232,6 +284,8 @@ async def ainvoke_judge_verdict(
             provider=provider,
             provider_source=provider_source,
             cost=cost,
+            n_calls=max(1, n_calls),
+            output_tokens=output_tokens,
         )
 
     def _accept(verdict: JudgeVerdict | None) -> JudgeCallResult | None:
@@ -246,25 +300,42 @@ async def ainvoke_judge_verdict(
                 method=method,
                 include_raw=True,
             )
-            payload = await structured.ainvoke(messages)
-            _record_metadata(*extract_call_metadata(payload))
+            n_calls += 1
+            payload = await _with_timeout(
+                structured.ainvoke(messages), timeout, model_name
+            )
+            _record_metadata(
+                *extract_call_metadata(payload), extract_output_tokens(payload)
+            )
             accepted = _accept(verdict_from_payload(payload))
             if accepted is not None:
                 return accepted
+            if finish_reason == "length":
+                # Sortie tronquée : une autre méthode produirait la même longueur.
+                return _result(None)
             if provider is None:
                 last_error = RuntimeError(f"{model_name}: {MISSING_PROVIDER_ERROR}")
+        except JudgeCallTimeout:
+            # Ne pas enchaîner d'autres appels longs : la tentative suivante
+            # (nodes, avec backoff) décidera.
+            raise
         except Exception as exc:
             last_error = exc
 
     raw_error: Exception | None = None
     try:
-        raw_message = await chat_model.ainvoke(messages)
+        n_calls += 1
+        raw_message = await _with_timeout(chat_model.ainvoke(messages), timeout, model_name)
+    except JudgeCallTimeout:
+        raise
     except Exception as exc:
         raw_error = exc
         raw_message = None
 
     if raw_message is not None:
-        _record_metadata(*extract_call_metadata(raw_message))
+        _record_metadata(
+            *extract_call_metadata(raw_message), extract_output_tokens(raw_message)
+        )
         accepted = _accept(verdict_from_text(message_text(raw_message.content)))
         if accepted is not None:
             return accepted

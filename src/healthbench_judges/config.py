@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     max_tokens: int = 4096
     judge_max_tokens: int = 32000
     judge_max_attempts: int = 3
+    # Délai max d'un appel HTTP au juge (secondes). 0 ou vide = pas de limite.
+    judge_call_timeout_s: float = 300.0
     judge_providers: dict[str, list[str]] = Field(default_factory=dict)
     judge_mode: Literal["grid", "per_criterion"] = "grid"
     judge_per_criterion_concurrency: int = 4

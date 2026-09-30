@@ -230,7 +230,8 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
             )
         output = result["judge_outputs"][0]
         self.assertEqual(output["missing_ids"], [1])
-        self.assertEqual(output["attempts"], 3)
+        # Le 2e essai est tronqué : on s'arrête là (pas de 3e appel).
+        self.assertEqual(output["attempts"], 2)
         self.assertEqual(output["finish_reason"], "stop")
         self.assertEqual(output["provider"], "z-ai")
         self.assertIsNone(output["error"])
@@ -298,7 +299,8 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(output["error"])
         self.assertIn("no parseable judge JSON", output["error"])
         self.assertIn("finish_reason=length", output["error"])
-        self.assertEqual(output["attempts"], 2)
+        # Une sortie tronquée n'est pas relancée : même prompt, même longueur.
+        self.assertEqual(output["attempts"], 1)
         self.assertEqual(output["finish_reason"], "length")
         self.assertEqual(output["verdict"]["results"], [])
 

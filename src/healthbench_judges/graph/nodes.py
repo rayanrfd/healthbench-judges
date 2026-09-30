@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -110,19 +111,47 @@ async def _judge_with_retries(
     provider_source: ProviderSource | None = None
     best: JudgeOutput | None = None
     attempts_made = 0
+    # Totaux sur toutes les tentatives : chaque appel est payé.
+    total_cost: float | None = None
+    total_calls = 0
+    total_duration = 0.0
+    total_tokens: int | None = None
+
+    def _usage() -> dict:
+        return {
+            "attempts": attempts_made,
+            "cost": total_cost,
+            "n_calls": total_calls,
+            "duration_s": round(total_duration, 3),
+            "output_tokens": total_tokens,
+        }
 
     for attempt in range(1, max_attempts + 1):
         attempts_made = attempt
         call: JudgeCallResult | None = None
+        truncated = False
+        started = time.monotonic()
         try:
-            call = await ainvoke_judge_verdict(
-                model_name,
-                build_judge_messages(messages, response, rubrics),
-                settings=settings,
-            )
+            try:
+                call = await ainvoke_judge_verdict(
+                    model_name,
+                    build_judge_messages(messages, response, rubrics),
+                    settings=settings,
+                )
+            finally:
+                total_duration += time.monotonic() - started
+            total_calls += max(1, int(getattr(call, "n_calls", 1) or 1))
+            if call.cost is not None:
+                total_cost = (total_cost or 0.0) + call.cost
+            call_tokens = getattr(call, "output_tokens", None)
+            if call_tokens is not None:
+                total_tokens = (total_tokens or 0) + call_tokens
             finish_reason = call.finish_reason
             provider = call.provider
             provider_source = call.provider_source
+            # Une sortie tronquée le sera encore au prochain essai (même
+            # prompt, même max_tokens) : on ne la relance pas.
+            truncated = call.finish_reason == "length"
             verdict = call.verdict
             if verdict is None:
                 last_error = (
@@ -155,7 +184,7 @@ async def _judge_with_retries(
                             [item.criterion_id] if item.criterion_id != 0 else []
                         ),
                     )
-                    return best.model_copy(update={"attempts": attempts_made})
+                    return best.model_copy(update=_usage())
             else:
                 clean, missing, duplicates, out_of_range = validate_coverage(
                     verdict, n_criteria
@@ -177,29 +206,33 @@ async def _judge_with_retries(
                 if best is None or len(missing) < len(best.missing_ids):
                     best = candidate
                 if not missing:
-                    return candidate.model_copy(update={"attempts": attempts_made})
+                    return candidate.model_copy(update=_usage())
                 last_error = f"{model_name} missing criterion ids {missing}"
         except Exception as exc:
             last_error = str(exc)
-            if call is not None:
+            if call is None:
+                total_calls += 1
+            else:
                 finish_reason = call.finish_reason
                 provider = call.provider
                 provider_source = call.provider_source
 
+        if truncated:
+            break
         if attempt < max_attempts:
             await asyncio.sleep(_backoff_seconds(attempt))
 
     if best is not None:
-        return best.model_copy(update={"attempts": attempts_made})
+        return best.model_copy(update=_usage())
     return JudgeOutput(
         judge_id=judge_id,
         model=model_name,
         verdict=JudgeVerdict(results=[]),
         error=last_error,
-        attempts=attempts_made,
         finish_reason=finish_reason,
         provider=provider,
         provider_source=provider_source,
+        **_usage(),
     )
 
 
@@ -254,8 +287,15 @@ async def _judge_per_criterion(
     attempts = 1
     cost_sum = 0.0
     n_costs = 0
+    n_calls = 0
+    duration = 0.0
+    tokens: int | None = None
     for index, output in scored:
         attempts = max(attempts, output.attempts)
+        n_calls += output.n_calls or 0
+        duration += output.duration_s or 0.0
+        if output.output_tokens is not None:
+            tokens = (tokens or 0) + output.output_tokens
         finish_reason = output.finish_reason
         provider = output.provider
         provider_sources.append(output.provider_source)
@@ -285,6 +325,9 @@ async def _judge_per_criterion(
             provider=provider,
             provider_source=provider_source,
             cost=total_cost,
+            n_calls=n_calls,
+            duration_s=round(duration, 3),
+            output_tokens=tokens,
             missing_ids=missing_ids,
         )
     return JudgeOutput(
@@ -297,6 +340,9 @@ async def _judge_per_criterion(
         provider=provider,
         provider_source=provider_source,
         cost=total_cost,
+        n_calls=n_calls,
+        duration_s=round(duration, 3),
+        output_tokens=tokens,
         missing_ids=missing_ids,
         duplicate_ids=sorted(set(duplicate_ids)),
         out_of_range_ids=sorted(set(out_of_range_ids)),
