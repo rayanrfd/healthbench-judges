@@ -48,6 +48,7 @@ class JudgeOutput(BaseModel):
     n_calls: int | None = None
     duration_s: float | None = None
     output_tokens: int | None = None
+    reasoning_tokens: int | None = None
     missing_ids: list[int] = Field(default_factory=list)
     duplicate_ids: list[int] = Field(default_factory=list)
     out_of_range_ids: list[int] = Field(default_factory=list)

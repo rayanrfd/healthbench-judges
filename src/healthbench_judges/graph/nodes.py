@@ -116,6 +116,7 @@ async def _judge_with_retries(
     total_calls = 0
     total_duration = 0.0
     total_tokens: int | None = None
+    total_reasoning: int | None = None
 
     def _usage() -> dict:
         return {
@@ -124,6 +125,7 @@ async def _judge_with_retries(
             "n_calls": total_calls,
             "duration_s": round(total_duration, 3),
             "output_tokens": total_tokens,
+            "reasoning_tokens": total_reasoning,
         }
 
     for attempt in range(1, max_attempts + 1):
@@ -146,6 +148,9 @@ async def _judge_with_retries(
             call_tokens = getattr(call, "output_tokens", None)
             if call_tokens is not None:
                 total_tokens = (total_tokens or 0) + call_tokens
+            call_reasoning = getattr(call, "reasoning_tokens", None)
+            if call_reasoning is not None:
+                total_reasoning = (total_reasoning or 0) + call_reasoning
             finish_reason = call.finish_reason
             provider = call.provider
             provider_source = call.provider_source
@@ -290,12 +295,15 @@ async def _judge_per_criterion(
     n_calls = 0
     duration = 0.0
     tokens: int | None = None
+    reasoning: int | None = None
     for index, output in scored:
         attempts = max(attempts, output.attempts)
         n_calls += output.n_calls or 0
         duration += output.duration_s or 0.0
         if output.output_tokens is not None:
             tokens = (tokens or 0) + output.output_tokens
+        if output.reasoning_tokens is not None:
+            reasoning = (reasoning or 0) + output.reasoning_tokens
         finish_reason = output.finish_reason
         provider = output.provider
         provider_sources.append(output.provider_source)
@@ -328,6 +336,7 @@ async def _judge_per_criterion(
             n_calls=n_calls,
             duration_s=round(duration, 3),
             output_tokens=tokens,
+            reasoning_tokens=reasoning,
             missing_ids=missing_ids,
         )
     return JudgeOutput(
@@ -343,6 +352,7 @@ async def _judge_per_criterion(
         n_calls=n_calls,
         duration_s=round(duration, 3),
         output_tokens=tokens,
+        reasoning_tokens=reasoning,
         missing_ids=missing_ids,
         duplicate_ids=sorted(set(duplicate_ids)),
         out_of_range_ids=sorted(set(out_of_range_ids)),

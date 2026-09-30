@@ -23,6 +23,41 @@ def load_env() -> bool:
 load_env()
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def parse_judge_reasoning(
+    value: object, judge_models: tuple[str, ...]
+) -> dict[str, str]:
+    """`JUDGE_REASONING_EFFORT` : soit un effort unique pour les 3 juges
+    (`none`), soit un objet JSON modèle → effort. Un juge absent garde le
+    réglage par défaut de son provider (rien n'est envoyé)."""
+    if value in (None, "", {}):
+        return {}
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("{"):
+            value = json.loads(text)
+        else:
+            value = {model: text for model in judge_models}
+    if not isinstance(value, dict):
+        raise ValueError("JUDGE_REASONING_EFFORT : un effort ou un objet JSON modèle → effort")
+    cleaned: dict[str, str] = {}
+    for model, effort in value.items():
+        effort_txt = str(effort).strip().lower()
+        if effort_txt not in REASONING_EFFORTS:
+            raise ValueError(
+                f"JUDGE_REASONING_EFFORT : effort inconnu {effort!r} pour {model} "
+                f"(valeurs : {', '.join(REASONING_EFFORTS)})"
+            )
+        if str(model) not in judge_models:
+            raise ValueError(
+                f"JUDGE_REASONING_EFFORT : {model} n'est pas dans JUDGE_MODELS"
+            )
+        cleaned[str(model)] = effort_txt
+    return cleaned
+
+
 def pinned_judge_providers(
     judge_models: tuple[str, ...],
     judge_providers: dict[str, list[str]],
@@ -77,6 +112,10 @@ class Settings(BaseSettings):
     judge_max_attempts: int = 3
     # Délai max d'un appel HTTP au juge (secondes). 0 ou vide = pas de limite.
     judge_call_timeout_s: float = 300.0
+    # Effort de raisonnement par juge (OpenRouter `reasoning.effort`). Vide =
+    # défaut du provider. Entre dans l'empreinte du jury quand il est réglé.
+    # `str` dans l'union : pydantic-settings accepte alors `none` (non JSON).
+    judge_reasoning_effort: dict[str, str] | str = Field(default_factory=dict)
     judge_providers: dict[str, list[str]] = Field(default_factory=dict)
     judge_mode: Literal["grid", "per_criterion"] = "grid"
     judge_per_criterion_concurrency: int = 4
@@ -113,6 +152,17 @@ class Settings(BaseSettings):
             }
         return value
 
+    @field_validator("judge_reasoning_effort", mode="before")
+    @classmethod
+    def keep_raw_reasoning(cls, value: object) -> object:
+        # Validé après coup (il faut connaître judge_models).
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("{"):
+                return json.loads(text)
+            return {"*": text} if text else {}
+        return value
+
     @field_validator("judge_mode", mode="before")
     @classmethod
     def parse_judge_mode(cls, value: object) -> object:
@@ -126,6 +176,14 @@ class Settings(BaseSettings):
             self,
             "judge_providers",
             pinned_judge_providers(self.judge_models, self.judge_providers),
+        )
+        raw = dict(self.judge_reasoning_effort or {})
+        if "*" in raw:
+            raw = raw["*"]
+        object.__setattr__(
+            self,
+            "judge_reasoning_effort",
+            parse_judge_reasoning(raw, tuple(self.judge_models)),
         )
         return self
 

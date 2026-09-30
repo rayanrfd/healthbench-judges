@@ -26,6 +26,7 @@ Set `OPENROUTER_API_KEY` in `.env`. Create a key at [openrouter.ai/settings/keys
 | `MAX_TOKENS` | `4096` | Generator only. |
 | `JUDGE_MAX_TOKENS` | `32000` | Judges; long rubrics otherwise truncate (`finish_reason=length`). 16000 truncated on the 34-criterion fixed grid. |
 | `JUDGE_MAX_ATTEMPTS` | `3` | Retries on exception, timeout, empty JSON, or missing criterion ids (backoff 1s, 2s). A truncated output (`finish_reason=length`) is not retried. |
+| `JUDGE_REASONING_EFFORT` | empty | OpenRouter `reasoning.effort` for judges: one value for all (`none`) or a JSON object model → effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`). Empty = provider default. Part of the jury fingerprint when set. Reasoning tokens are reported per judge. |
 | `JUDGE_CALL_TIMEOUT_S` | `300` | Max seconds per judge HTTP call; a timeout counts as a transient failure and is retried. `0` disables it. |
 | `JUDGE_PROVIDERS` | *(requis)* | JSON `model_id → [un seul slug]`. Envoyé à OpenRouter en `provider.order` avec `allow_fallbacks: false`. Erreur au démarrage si un juge n'est pas épinglé. |
 | `JUDGE_MODE` | `grid` | `grid`: one call per judge with the full rubric. `per_criterion`: one call per criterion (re-indexed). |

@@ -32,8 +32,9 @@ def jury_instrument(
 ) -> dict[str, Any]:
     """Description canonique du jury (JSON-sérialisable).
 
-    `fixed_grid_sha256` n'apparaît que si une grille fixe est utilisée : les
-    empreintes existantes (grilles par question) ne changent pas.
+    `fixed_grid_sha256` n'apparaît que si une grille fixe est utilisée, et
+    `judge_reasoning_effort` que si un effort est réglé : les empreintes
+    existantes ne changent pas.
     """
     providers = getattr(settings, "judge_providers", {}) or {}
     instrument = {
@@ -51,6 +52,14 @@ def jury_instrument(
     }
     if fixed_grid_sha256 is not None:
         instrument["fixed_grid_sha256"] = fixed_grid_sha256
+    efforts = getattr(settings, "judge_reasoning_effort", None) or {}
+    if efforts:
+        # Absent si non réglé : les empreintes existantes ne changent pas.
+        instrument["judge_reasoning_effort"] = {
+            str(model): efforts[model]
+            for model in settings.judge_models
+            if model in efforts
+        }
     return instrument
 
 

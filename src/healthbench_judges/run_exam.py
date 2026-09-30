@@ -303,12 +303,13 @@ def judge_usage(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             stats = acc.setdefault(
                 judge_id,
                 {"n_outputs": 0, "n_calls": 0, "cost": 0.0, "output_tokens": 0,
-                 "durations": []},
+                 "reasoning_tokens": 0, "durations": []},
             )
             stats["n_outputs"] += 1
             stats["n_calls"] += int(output.get("n_calls") or 0)
             stats["cost"] += float(output.get("cost") or 0.0)
             stats["output_tokens"] += int(output.get("output_tokens") or 0)
+            stats["reasoning_tokens"] += int(output.get("reasoning_tokens") or 0)
             if output.get("duration_s") is not None:
                 stats["durations"].append(float(output["duration_s"]))
     report: dict[str, dict[str, Any]] = {}
@@ -371,6 +372,7 @@ def _print_summary(config: str, summary: dict[str, Any]) -> None:
         print(
             f"  {judge_id} usage: calls={usage['n_calls']} cost={usage['cost']:.4f} "
             f"tokens={usage['output_tokens']} "
+            f"reasoning={usage.get('reasoning_tokens', 0)} "
             f"duration_mean={'n/a' if mean_d is None else f'{mean_d:.1f}s'} "
             f"duration_max={'n/a' if max_d is None else f'{max_d:.1f}s'}"
         )

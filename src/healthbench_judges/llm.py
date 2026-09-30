@@ -27,6 +27,7 @@ class JudgeCallResult:
     # `cost` est la somme de leurs coûts, pas seulement celui du dernier.
     n_calls: int = 1
     output_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 def judge_call_timeout(settings: object) -> float | None:
@@ -48,20 +49,32 @@ async def _with_timeout(awaitable: Any, timeout: float | None, model_name: str) 
         ) from exc
 
 
-def extract_output_tokens(payload: object) -> int | None:
+def _usage_metadata(payload: object) -> dict[str, Any]:
     raw: object = payload
     if isinstance(payload, dict):
         raw = payload.get("raw", payload)
     usage = getattr(raw, "usage_metadata", None)
     if usage is None and isinstance(raw, dict):
         usage = raw.get("usage_metadata")
-    if not isinstance(usage, dict):
-        return None
-    value = usage.get("output_tokens")
+    return usage if isinstance(usage, dict) else {}
+
+
+def _as_int(value: object) -> int | None:
     try:
         return None if value is None else int(value)
     except (TypeError, ValueError):
         return None
+
+
+def extract_output_tokens(payload: object) -> int | None:
+    return _as_int(_usage_metadata(payload).get("output_tokens"))
+
+
+def extract_reasoning_tokens(payload: object) -> int | None:
+    details = _usage_metadata(payload).get("output_token_details") or {}
+    if not isinstance(details, dict):
+        return None
+    return _as_int(details.get("reasoning"))
 
 
 MISSING_PROVIDER_ERROR = "OpenRouter did not return an upstream provider"
@@ -94,6 +107,7 @@ def build_chat_model(
     max_tokens: int,
     settings: Settings | None = None,
     openrouter_provider: dict[str, Any] | None = None,
+    reasoning: dict[str, Any] | None = None,
 ) -> ChatOpenRouter:
     settings = settings or get_settings()
     if not settings.openrouter_api_key:
@@ -110,7 +124,15 @@ def build_chat_model(
     }
     if openrouter_provider:
         kwargs["openrouter_provider"] = openrouter_provider
+    if reasoning:
+        kwargs["reasoning"] = reasoning
     return ChatOpenRouter(**kwargs)
+
+
+def judge_reasoning(model: str, settings: object) -> dict[str, Any] | None:
+    efforts = getattr(settings, "judge_reasoning_effort", None) or {}
+    effort = efforts.get(model)
+    return {"effort": effort} if effort else None
 
 
 def build_generator_model(settings: Settings | None = None) -> ChatOpenRouter:
@@ -243,6 +265,7 @@ async def ainvoke_judge_verdict(
         max_tokens=settings.judge_max_tokens,
         settings=settings,
         openrouter_provider=provider_preferences(model_name, settings),
+        reasoning=judge_reasoning(model_name, settings),
     )
     last_error: Exception | None = None
     finish_reason: str | None = None
@@ -250,6 +273,7 @@ async def ainvoke_judge_verdict(
     provider_source: ProviderSource | None = None
     cost: float | None = None
     output_tokens: int | None = None
+    reasoning_tokens: int | None = None
     n_calls = 0
     timeout = judge_call_timeout(settings)
 
@@ -258,8 +282,12 @@ async def ainvoke_judge_verdict(
         extracted_provider: str | None,
         extracted_cost: float | None,
         extracted_tokens: int | None = None,
+        extracted_reasoning: int | None = None,
     ) -> None:
         nonlocal finish_reason, provider, provider_source, cost, output_tokens
+        nonlocal reasoning_tokens
+        if extracted_reasoning is not None:
+            reasoning_tokens = (reasoning_tokens or 0) + extracted_reasoning
         finish_reason = extracted_finish
         if extracted_cost is not None:
             cost = (cost or 0.0) + extracted_cost
@@ -286,6 +314,7 @@ async def ainvoke_judge_verdict(
             cost=cost,
             n_calls=max(1, n_calls),
             output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
 
     def _accept(verdict: JudgeVerdict | None) -> JudgeCallResult | None:
@@ -305,7 +334,9 @@ async def ainvoke_judge_verdict(
                 structured.ainvoke(messages), timeout, model_name
             )
             _record_metadata(
-                *extract_call_metadata(payload), extract_output_tokens(payload)
+                *extract_call_metadata(payload),
+                extract_output_tokens(payload),
+                extract_reasoning_tokens(payload),
             )
             accepted = _accept(verdict_from_payload(payload))
             if accepted is not None:
@@ -334,7 +365,9 @@ async def ainvoke_judge_verdict(
 
     if raw_message is not None:
         _record_metadata(
-            *extract_call_metadata(raw_message), extract_output_tokens(raw_message)
+            *extract_call_metadata(raw_message),
+            extract_output_tokens(raw_message),
+            extract_reasoning_tokens(raw_message),
         )
         accepted = _accept(verdict_from_text(message_text(raw_message.content)))
         if accepted is not None:
